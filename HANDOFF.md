@@ -6,7 +6,7 @@
 - **완료 주차**: 1주차 코어 MVP (ROADMAP.md 참조)
 - **최종 갱신**: 2026-11-23
 - **원격 저장소**: https://github.com/nicks2809/GridForge (Private, 브랜치 `main`)
-- **MVP 커밋**: (첫 푸시 후 기록)
+- **MVP 커밋**: `1848c79` (feat: 1주차 MVP) — 이후 커밋은 `git log` 참조
 
 ## 검증 결과 (마지막 세션)
 | 항목 | 결과 |
