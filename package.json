@@ -1,0 +1,20 @@
+{
+  "name": "gridforge",
+  "private": true,
+  "version": "0.1.0",
+  "description": "주간 누적형 2D 공장 자동화 시뮬레이터 (Headless 결정론적 시뮬레이션 + Canvas2D 렌더러)",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "check": "tsc --noEmit && vitest run && vite build"
+  },
+  "devDependencies": {
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.1"
+  }
+}

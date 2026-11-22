@@ -1,0 +1,193 @@
+import {
+  FUEL_CAP,
+  FUEL_TICKS_PER_COAL,
+  ITEM_IDS,
+  MACHINE_INPUT_CAP,
+  MACHINE_OUTPUT_CAP,
+  MINER_INTERVAL,
+  MINER_OUTPUT_CAP,
+  RECIPES,
+  RESOURCE_BY_CODE,
+  STATS_BUCKET_COUNT,
+  STATS_BUCKET_TICKS,
+} from './registry';
+import type { RecipeSpec } from './registry';
+import type { BuildingEntity, ItemId, ItemStacks, WorldState } from './types';
+
+function count(stacks: ItemStacks, id: ItemId): number {
+  return stacks[id] ?? 0;
+}
+
+function add(stacks: ItemStacks, id: ItemId, n: number): void {
+  const next = count(stacks, id) + n;
+  if (next <= 0) delete stacks[id];
+  else stacks[id] = next;
+}
+
+export function stackTotal(stacks: ItemStacks): number {
+  let total = 0;
+  for (const id of ITEM_IDS) total += count(stacks, id);
+  return total;
+}
+
+function recipeOf(b: BuildingEntity): RecipeSpec | null {
+  return b.recipe ? RECIPES[b.recipe] : null;
+}
+
+/** 용광로가 광석으로부터 자동 선택하는 레시피 */
+function furnaceRecipeForOre(item: ItemId): RecipeSpec | null {
+  if (item === 'iron_ore') return RECIPES.smelt_iron;
+  if (item === 'copper_ore') return RECIPES.smelt_copper;
+  return null;
+}
+
+/**
+ * 생산 설비(용광로/조립기) 입력 수락 판정 및 적재.
+ * 수락 시 true를 반환하며 아이템은 버퍼에 적재된다.
+ */
+export function machineAccept(b: BuildingEntity, item: ItemId): boolean {
+  if (b.kind === 'furnace') {
+    if (item === 'coal') {
+      if (count(b.input, 'coal') >= FUEL_CAP) return false;
+      add(b.input, 'coal', 1);
+      return true;
+    }
+    let recipe = recipeOf(b);
+    if (!recipe) {
+      // 레시피 미지정: 처음 들어온 광석으로 자동 고정
+      recipe = furnaceRecipeForOre(item);
+      if (!recipe) return false;
+      b.recipe = recipe.id;
+    }
+    if (recipe.inputs[item] === undefined) return false;
+    if (count(b.input, item) >= MACHINE_INPUT_CAP) return false;
+    add(b.input, item, 1);
+    return true;
+  }
+  if (b.kind === 'assembler') {
+    const recipe = recipeOf(b);
+    if (!recipe || recipe.inputs[item] === undefined) return false;
+    if (count(b.input, item) >= MACHINE_INPUT_CAP) return false;
+    add(b.input, item, 1);
+    return true;
+  }
+  return false;
+}
+
+/** 허브 납품 처리(항상 수락) */
+export function hubAccept(world: WorldState, item: ItemId): boolean {
+  const stats = world.stats;
+  stats.delivered[item] += 1;
+  const bucket = stats.buckets[item];
+  bucket[stats.bucketIndex] = (bucket[stats.bucketIndex] ?? 0) + 1;
+  return true;
+}
+
+/** 초 단위 링 버퍼 회전(매 STATS_BUCKET_TICKS 틱) */
+export function rollStats(world: WorldState): void {
+  if (world.tick === 0 || world.tick % STATS_BUCKET_TICKS !== 0) return;
+  const stats = world.stats;
+  stats.bucketIndex = (stats.bucketIndex + 1) % STATS_BUCKET_COUNT;
+  for (const id of ITEM_IDS) stats.buckets[id][stats.bucketIndex] = 0;
+}
+
+/** 최근 60초 기준 분당 납품량 */
+export function deliveryRatePerMinute(world: WorldState, item: ItemId): number {
+  const bucket = world.stats.buckets[item];
+  let sum = 0;
+  for (let i = 0; i < bucket.length; i++) sum += bucket[i] ?? 0;
+  return sum;
+}
+
+function ensureFuel(b: BuildingEntity): boolean {
+  if (b.fuelTicks > 0) return true;
+  if (count(b.input, 'coal') > 0) {
+    add(b.input, 'coal', -1);
+    b.fuelTicks += FUEL_TICKS_PER_COAL;
+    return true;
+  }
+  return false;
+}
+
+function canStart(b: BuildingEntity, recipe: RecipeSpec): boolean {
+  for (const id of ITEM_IDS) {
+    const need = recipe.inputs[id];
+    if (need !== undefined && count(b.input, id) < need) return false;
+    const out = recipe.outputs[id];
+    if (out !== undefined && count(b.output, id) + out > MACHINE_OUTPUT_CAP) return false;
+  }
+  return true;
+}
+
+/** 생산 설비 1틱 진행 */
+export function tickMachine(b: BuildingEntity): void {
+  const recipe = recipeOf(b);
+  if (!recipe) {
+    b.active = false;
+    return;
+  }
+  const needsFuel = b.kind === 'furnace';
+  if (b.progress === 0) {
+    if (!canStart(b, recipe)) {
+      b.active = false;
+      return;
+    }
+    if (needsFuel && !ensureFuel(b)) {
+      b.active = false;
+      return;
+    }
+    for (const id of ITEM_IDS) {
+      const need = recipe.inputs[id];
+      if (need !== undefined) add(b.input, id, -need);
+    }
+  } else if (needsFuel && !ensureFuel(b)) {
+    b.active = false;
+    return;
+  }
+  if (needsFuel) b.fuelTicks -= 1;
+  b.progress += 1;
+  b.active = true;
+  if (b.progress >= recipe.ticks) {
+    for (const id of ITEM_IDS) {
+      const out = recipe.outputs[id];
+      if (out !== undefined) add(b.output, id, out);
+    }
+    b.progress = 0;
+  }
+}
+
+/** 채굴기 1틱 진행(하부 자원 타일 채굴, 무한 매장량) */
+export function tickMiner(world: WorldState, b: BuildingEntity): void {
+  const resource = RESOURCE_BY_CODE[world.resources[b.y * world.width + b.x] ?? 0] ?? null;
+  if (!resource) {
+    b.active = false;
+    return;
+  }
+  if (stackTotal(b.output) >= MINER_OUTPUT_CAP) {
+    b.active = false;
+    return;
+  }
+  b.active = true;
+  b.cooldown += 1;
+  if (b.cooldown >= MINER_INTERVAL) {
+    b.cooldown = 0;
+    add(b.output, resource, 1);
+  }
+}
+
+/** 출력 버퍼에서 다음 배출 대상 아이템(레지스트리 순서 우선) */
+export function peekOutput(b: BuildingEntity): ItemId | null {
+  for (const id of ITEM_IDS) {
+    if (count(b.output, id) > 0) return id;
+  }
+  return null;
+}
+
+export function takeOutput(b: BuildingEntity, id: ItemId): void {
+  add(b.output, id, -1);
+}
+
+/** 설비 내부에 보관 중인 전체 아이템 수(보존 법칙 검증용) */
+export function heldItemCount(b: BuildingEntity): number {
+  return stackTotal(b.input) + stackTotal(b.output) + (b.item ? 1 : 0);
+}

@@ -1,0 +1,156 @@
+import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_WIDTH, STATS_BUCKET_COUNT } from './registry';
+import type { BuildingEntity, BuildingKind, Direction, HubStats, ItemId, WorldState } from './types';
+
+/** 시드 기반 32비트 PRNG(mulberry32). 반환값 범위 [0, 1). */
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function hubOrigin(width: number, height: number): { x: number; y: number } {
+  return { x: Math.floor(width / 2) - 1, y: Math.floor(height / 2) - 1 };
+}
+
+/** 허브 주변 자원 비움 반경(허브 중심 기준 Chebyshev 거리) */
+const HUB_CLEAR_RADIUS = 3;
+/** 보장 자원 패치: 허브 중심으로부터 거리 범위 */
+const GUARANTEED_MIN_DIST = 9;
+const GUARANTEED_MAX_DIST = 12;
+const EXTRA_PATCH_COUNT = 10;
+
+function stampPatch(
+  res: Uint8Array,
+  width: number,
+  height: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  code: number,
+  rng: () => number,
+): void {
+  const r = Math.ceil(radius + 1);
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      const x = cx + dx;
+      const y = cy + dy;
+      if (x < 0 || y < 0 || x >= width || y >= height) continue;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      const threshold = radius + (rng() - 0.5) * 1.4;
+      if (d <= threshold) res[y * width + x] = code;
+    }
+  }
+}
+
+/**
+ * 시드로부터 자원 지형을 생성한다(동일 시드 = 동일 결과).
+ * 허브 주변 3방향에 철/구리/석탄 패치를 보장한다.
+ */
+export function generateResources(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT): Uint8Array {
+  const rng = mulberry32(seed);
+  const res = new Uint8Array(width * height);
+  const hub = hubOrigin(width, height);
+  const hcx = hub.x + 0.5;
+  const hcy = hub.y + 0.5;
+
+  // 원거리 추가 패치(보장 패치가 덮어쓰도록 먼저 배치)
+  for (let i = 0; i < EXTRA_PATCH_COUNT; i++) {
+    const code = 1 + Math.floor(rng() * 3);
+    let cx = 0;
+    let cy = 0;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      cx = Math.floor(rng() * width);
+      cy = Math.floor(rng() * height);
+      if (Math.hypot(cx - hcx, cy - hcy) > 16) break;
+    }
+    stampPatch(res, width, height, cx, cy, 2.5 + rng() * 2, code, rng);
+  }
+
+  // 보장 패치: 철(1), 구리(2), 석탄(3)을 120도 간격으로 배치
+  const base = rng() * Math.PI * 2;
+  for (let k = 0; k < 3; k++) {
+    const angle = base + (k * Math.PI * 2) / 3;
+    const dist = GUARANTEED_MIN_DIST + rng() * (GUARANTEED_MAX_DIST - GUARANTEED_MIN_DIST);
+    const cx = Math.round(hcx + Math.cos(angle) * dist);
+    const cy = Math.round(hcy + Math.sin(angle) * dist);
+    stampPatch(res, width, height, cx, cy, 3 + rng(), k + 1, rng);
+  }
+
+  // 허브 주변 비우기
+  for (let y = hub.y - HUB_CLEAR_RADIUS; y <= hub.y + 1 + HUB_CLEAR_RADIUS; y++) {
+    for (let x = hub.x - HUB_CLEAR_RADIUS; x <= hub.x + 1 + HUB_CLEAR_RADIUS; x++) {
+      if (x < 0 || y < 0 || x >= width || y >= height) continue;
+      res[y * width + x] = 0;
+    }
+  }
+  return res;
+}
+
+export function createEmptyStats(): HubStats {
+  const delivered = {} as Record<ItemId, number>;
+  const buckets = {} as Record<ItemId, number[]>;
+  for (const id of ITEM_IDS) {
+    delivered[id] = 0;
+    buckets[id] = new Array<number>(STATS_BUCKET_COUNT).fill(0);
+  }
+  return { delivered, buckets, bucketIndex: 0 };
+}
+
+export function createBuilding(id: number, kind: BuildingKind, x: number, y: number, dir: Direction): BuildingEntity {
+  return {
+    id,
+    kind,
+    x,
+    y,
+    dir,
+    item: null,
+    progress: 0,
+    input: {},
+    output: {},
+    fuelTicks: 0,
+    recipe: kind === 'assembler' ? 'gear' : null,
+    splitterToggle: 0,
+    cooldown: 0,
+    active: false,
+  };
+}
+
+/** 점유 맵에 건물 영역을 기록한다. */
+export function stampOccupancy(world: WorldState, b: BuildingEntity, value: number): void {
+  const spec = BUILDINGS[b.kind];
+  for (let dy = 0; dy < spec.height; dy++) {
+    for (let dx = 0; dx < spec.width; dx++) {
+      world.occupancy[(b.y + dy) * world.width + (b.x + dx)] = value;
+    }
+  }
+}
+
+/** 신규 월드 생성(자원 지형 + 중앙 허브). */
+export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT): WorldState {
+  const normalizedSeed = seed >>> 0;
+  const world: WorldState = {
+    seed: normalizedSeed,
+    width,
+    height,
+    tick: 0,
+    resources: generateResources(normalizedSeed, width, height),
+    occupancy: new Int32Array(width * height),
+    buildings: new Map(),
+    buildingList: [],
+    nextId: 1,
+    hubId: 0,
+    stats: createEmptyStats(),
+  };
+  const origin = hubOrigin(width, height);
+  const hub = createBuilding(world.nextId++, 'hub', origin.x, origin.y, 0);
+  world.buildings.set(hub.id, hub);
+  world.buildingList.push(hub);
+  world.hubId = hub.id;
+  stampOccupancy(world, hub, hub.id);
+  return world;
+}
