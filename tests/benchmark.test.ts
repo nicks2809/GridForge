@@ -32,4 +32,32 @@ describe('benchmark', () => {
     expect(e.countHeldItems() - minerHeld).toBe(initialLoopItems);
     expect(elapsed).toBeLessThan(2000);
   });
+
+  it('전력망 포함 800+ 건물(전기 채굴기 360 · 벨트 360 · 전신주 · 발전기) × 200틱', () => {
+    const e = newEngine(4242);
+    for (let row = 0; row < 6; row++) {
+      const y = 40 + row * 3;
+      for (let x = 2; x < 62; x++) {
+        setResource(e, x, y, 'copper_ore');
+        e.place('electric_miner', x, y, 2);
+        e.place('belt', x, y + 1, 1);
+      }
+      for (let x = 2; x < 62; x += 4) e.place('pole', x, y + 2, 0);
+      for (const gx of [4, 24, 44]) {
+        e.place('generator', gx, y + 2, 0);
+        for (let i = 0; i < 5; i++) e.insertItem(gx, y + 2, 'coal');
+      }
+    }
+    expect(e.world.buildingList.length).toBeGreaterThanOrEqual(800);
+    const t0 = performance.now();
+    e.stepMany(200);
+    const elapsed = performance.now() - t0;
+    // eslint-disable-next-line no-console
+    console.log(`[benchmark] power: ${e.world.buildingList.length} buildings x 200 ticks = ${elapsed.toFixed(1)} ms`);
+    expect(e.power.grids.length).toBe(1);
+    expect(e.powerStats.supply).toBe(18 * 12);
+    const mined = e.countHeldItems() - 18 * 5 + e.world.buildingList.filter((b) => b.kind === 'generator').reduce((s, b) => s + (5 - (b.input.coal ?? 0)), 0);
+    expect(mined).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(2000);
+  });
 });

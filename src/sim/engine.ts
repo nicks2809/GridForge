@@ -1,8 +1,10 @@
 import { createBuilding, createWorld, stampOccupancy } from './worldGen';
 import { heldItemCount, peekOutput, rollStats, takeOutput, tickMachine, tickMiner } from './production';
-import { BUILDINGS, RECIPES, RESOURCE_BY_CODE, isMachineKind } from './registry';
+import { PowerSystem } from './power';
+import type { PowerGrid, PowerStats } from './power';
+import { BUILDINGS, RECIPES, RESOURCE_BY_CODE, isMachineKind, isMinerKind, isOutputKind, isTransportKind, recipeClassOf } from './registry';
 import { deserializeWorld, parseSave, serializeWorld } from './save';
-import { TransportSolver, acceptItem, pushToFront } from './transport';
+import { TransportSolver, acceptItem, pushToFront, tunnelEntranceOf, tunnelPartner } from './transport';
 import { rotateCW } from './types';
 import type {
   BuildingEntity,
@@ -11,7 +13,7 @@ import type {
   ItemId,
   PlaceResult,
   RecipeId,
-  SaveSnapshotV1,
+  SaveSnapshotV2,
   WorldState,
 } from './types';
 
@@ -21,16 +23,18 @@ import type {
  */
 export class SimulationEngine {
   private readonly transport: TransportSolver;
+  readonly power: PowerSystem;
 
   constructor(readonly world: WorldState) {
     this.transport = new TransportSolver(world);
+    this.power = new PowerSystem(world);
   }
 
   static create(seed: number): SimulationEngine {
     return new SimulationEngine(createWorld(seed));
   }
 
-  /** 스냅샷 객체로부터 복원. 손상 데이터는 오류 메시지를 반환한다. */
+  /** 스냅샷 객체로부터 복원(v1은 자동 마이그레이션). 손상 데이터는 오류 메시지를 반환한다. */
   static fromSnapshot(data: unknown): { ok: true; engine: SimulationEngine } | { ok: false; error: string } {
     const r = deserializeWorld(data);
     return r.ok ? { ok: true, engine: new SimulationEngine(r.world) } : r;
@@ -46,22 +50,38 @@ export class SimulationEngine {
     return this.world.tick;
   }
 
-  /** 1틱 진행: 통계 회전 → 벨트 전진 → 이송 해석 → 생산 → 배출 */
+  /** 1틱 진행: 통계 회전 → 벨트 전진 → 이송 해석 → 전력 정산 → 생산 → 배출 */
   step(): void {
     const w = this.world;
     rollStats(w);
     this.transport.advance();
     this.transport.resolveAll();
+    this.power.settle();
 
     const list = w.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if (b.kind === 'miner') tickMiner(w, b);
-      else if (isMachineKind(b.kind)) tickMachine(b);
+      switch (b.kind) {
+        case 'miner':
+          tickMiner(w, b);
+          break;
+        case 'electric_miner':
+          tickMiner(w, b, BUILDINGS.electric_miner.speed * this.power.satisfactionOf(b));
+          break;
+        case 'furnace':
+        case 'assembler':
+          tickMachine(b);
+          break;
+        case 'electric_assembler':
+          tickMachine(b, BUILDINGS.electric_assembler.speed * this.power.satisfactionOf(b));
+          break;
+        default:
+          break;
+      }
     }
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if (b.kind !== 'miner' && !isMachineKind(b.kind)) continue;
+      if (!isOutputKind(b.kind)) continue;
       const item = peekOutput(b);
       if (item !== null && pushToFront(w, b, item)) takeOutput(b, item);
     }
@@ -104,7 +124,7 @@ export class SimulationEngine {
         }
       }
     }
-    if (kind === 'miner' && this.resourceAt(x, y) === null) {
+    if (isMinerKind(kind) && this.resourceAt(x, y) === null) {
       return { ok: false, reason: '채굴기는 자원 타일 위에만 설치할 수 있습니다.' };
     }
     return { ok: true, id: 0 };
@@ -119,10 +139,11 @@ export class SimulationEngine {
       return { ok: true, id: existing.id };
     }
     const w = this.world;
-    const b = createBuilding(w.nextId++, kind, x, y, dir);
+    const b = createBuilding(w.nextId++, kind, x, y, BUILDINGS[kind].rotatable ? dir : 0);
     w.buildings.set(b.id, b);
     w.buildingList.push(b);
     stampOccupancy(w, b, b.id);
+    this.power.markDirty();
     return { ok: true, id: b.id };
   }
 
@@ -135,6 +156,7 @@ export class SimulationEngine {
     w.buildings.delete(b.id);
     const idx = w.buildingList.indexOf(b);
     if (idx >= 0) w.buildingList.splice(idx, 1);
+    this.power.markDirty();
     return true;
   }
 
@@ -154,7 +176,7 @@ export class SimulationEngine {
     if (!b || !isMachineKind(b.kind)) return false;
     if (recipe === null) {
       if (b.kind !== 'furnace') return false;
-    } else if (RECIPES[recipe].machine !== b.kind) {
+    } else if (RECIPES[recipe].machine !== recipeClassOf(b.kind)) {
       return false;
     }
     if (b.recipe === recipe) return true;
@@ -172,7 +194,7 @@ export class SimulationEngine {
   insertItem(x: number, y: number, item: ItemId): boolean {
     const b = this.getBuildingAt(x, y);
     if (!b) return false;
-    if (b.kind === 'belt' || b.kind === 'splitter') {
+    if (isTransportKind(b.kind)) {
       if (b.item !== null) return false;
       b.item = item;
       b.progress = 0;
@@ -189,7 +211,24 @@ export class SimulationEngine {
     return total;
   }
 
-  serialize(): SaveSnapshotV1 {
+  /** 지하 벨트 입구/출구의 연결 상대(없으면 null) */
+  tunnelPartnerOf(b: BuildingEntity): BuildingEntity | null {
+    if (b.kind === 'tunnel_in') return tunnelPartner(this.world, b);
+    if (b.kind === 'tunnel_out') return tunnelEntranceOf(this.world, b);
+    return null;
+  }
+
+  /** 건물이 속한 전력망(없으면 null) */
+  powerGridOf(b: BuildingEntity): PowerGrid | null {
+    return this.power.gridOf(b);
+  }
+
+  /** 직전 정산 기준 전체 전력 요약 */
+  get powerStats(): Readonly<PowerStats> {
+    return this.power.stats;
+  }
+
+  serialize(): SaveSnapshotV2 {
     return serializeWorld(this.world);
   }
 }

@@ -1,9 +1,9 @@
-import { BUILDINGS, ITEM_IDS, RECIPES, STATS_BUCKET_COUNT, isBuildingKind, isItemId, isRecipeId } from './registry';
+import { BUILDINGS, ITEM_IDS, RECIPES, STATS_BUCKET_COUNT, isBuildingKind, isItemId, isMachineKind, isMinerKind, isRecipeId, recipeClassOf } from './registry';
 import { createEmptyStats, generateResources, stampOccupancy } from './worldGen';
 import { isDirection } from './types';
-import type { BuildingEntity, HubStats, ItemId, ItemStacks, SaveSnapshotV1, WorldState } from './types';
+import type { BuildingEntity, HubStats, ItemId, ItemStacks, SaveSnapshotV2, WorldState } from './types';
 
-export const SAVE_SCHEMA_VERSION = 1;
+export const SAVE_SCHEMA_VERSION = 2;
 const MAX_MAP_SIZE = 256;
 
 export type LoadResult = { ok: true; world: WorldState } | { ok: false; error: string };
@@ -33,6 +33,7 @@ function cloneBuilding(b: BuildingEntity): BuildingEntity {
     splitterToggle: b.splitterToggle,
     cooldown: b.cooldown,
     active: b.active,
+    inputCursor: b.inputCursor,
   };
 }
 
@@ -46,10 +47,10 @@ function cloneStats(s: HubStats): HubStats {
   return { delivered, buckets, bucketIndex: s.bucketIndex };
 }
 
-/** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드로 재생성). */
-export function serializeWorld(world: WorldState): SaveSnapshotV1 {
+/** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드로 재생성, 전력망은 파생 상태). */
+export function serializeWorld(world: WorldState): SaveSnapshotV2 {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     seed: world.seed,
     width: world.width,
     height: world.height,
@@ -71,6 +72,33 @@ function isNonNegInt(v: unknown): v is number {
 
 function isFiniteNonNeg(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
+}
+
+/** v1에 존재하던 아이템(마이그레이션 시 통계 보충 판단 기준) */
+const V1_ITEM_IDS: readonly string[] = ['iron_ore', 'copper_ore', 'coal', 'iron_plate', 'copper_plate', 'gear'];
+
+/**
+ * v1 → v2 마이그레이션(순수 함수, 입력 비변경).
+ * - 모든 건물에 inputCursor = 0 추가
+ * - 통계에 v2 신규 아이템(copper_cable, circuit) 항목을 0으로 보충
+ * 구조 검증은 하지 않으며(후속 v2 검증이 담당), 비정상 형태는 가능한 한 그대로 전달한다.
+ */
+export function migrateV1toV2(data: Record<string, unknown>): Record<string, unknown> {
+  const buildings = Array.isArray(data.buildings)
+    ? data.buildings.map((b) => (isRecord(b) ? { ...b, inputCursor: 0 } : b))
+    : data.buildings;
+  let stats = data.stats;
+  if (isRecord(stats) && isRecord(stats.delivered) && isRecord(stats.buckets)) {
+    const delivered: Record<string, unknown> = { ...stats.delivered };
+    const buckets: Record<string, unknown> = { ...stats.buckets };
+    for (const id of ITEM_IDS) {
+      if (V1_ITEM_IDS.includes(id)) continue;
+      if (!(id in delivered)) delivered[id] = 0;
+      if (!(id in buckets)) buckets[id] = new Array<number>(STATS_BUCKET_COUNT).fill(0);
+    }
+    stats = { ...stats, delivered, buckets };
+  }
+  return { ...data, schemaVersion: 2, buildings, stats };
 }
 
 function parseStacks(v: unknown, path: string): ItemStacks | string {
@@ -99,10 +127,13 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
   if (typeof output === 'string') return output;
   if (!isNonNegInt(v.fuelTicks)) return `${p}.fuelTicks가 유효하지 않습니다.`;
   if (v.recipe !== null && !isRecipeId(v.recipe)) return `${p}.recipe가 유효하지 않습니다.`;
-  if (v.recipe !== null && RECIPES[v.recipe].machine !== v.kind) return `${p}.recipe가 건물 종류와 맞지 않습니다.`;
+  if (v.recipe !== null && (!isMachineKind(v.kind) || RECIPES[v.recipe].machine !== recipeClassOf(v.kind))) {
+    return `${p}.recipe가 건물 종류와 맞지 않습니다.`;
+  }
   if (v.splitterToggle !== 0 && v.splitterToggle !== 1) return `${p}.splitterToggle이 유효하지 않습니다.`;
-  if (!isNonNegInt(v.cooldown)) return `${p}.cooldown이 유효하지 않습니다.`;
+  if (!isFiniteNonNeg(v.cooldown)) return `${p}.cooldown이 유효하지 않습니다.`;
   if (typeof v.active !== 'boolean') return `${p}.active가 유효하지 않습니다.`;
+  if (!isDirection(v.inputCursor)) return `${p}.inputCursor가 유효하지 않습니다.`;
   return {
     id: v.id,
     kind: v.kind,
@@ -118,6 +149,7 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
     splitterToggle: v.splitterToggle,
     cooldown: v.cooldown,
     active: v.active,
+    inputCursor: v.inputCursor,
   };
 }
 
@@ -141,13 +173,15 @@ function parseStats(v: unknown): HubStats | string {
 }
 
 /**
- * 손상 방어 역직렬화. 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성을 검증한다.
+ * 손상 방어 역직렬화. v1은 migrateV1toV2로 변환 후 v2 규칙으로 검증한다.
+ * 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성, 채굴기 자원 위치를 검증하며
  * 실패 시 예외 대신 오류 메시지를 반환한다.
  */
-export function deserializeWorld(data: unknown): LoadResult {
+export function deserializeWorld(raw: unknown): LoadResult {
   const fail = (error: string): LoadResult => ({ ok: false, error });
-  if (!isRecord(data)) return fail('세이브 데이터가 객체가 아닙니다.');
-  if (data.schemaVersion !== SAVE_SCHEMA_VERSION) return fail(`지원하지 않는 schemaVersion: ${String(data.schemaVersion)}`);
+  if (!isRecord(raw)) return fail('세이브 데이터가 객체가 아닙니다.');
+  const data = raw.schemaVersion === 1 ? migrateV1toV2(raw) : raw;
+  if (data.schemaVersion !== SAVE_SCHEMA_VERSION) return fail(`지원하지 않는 schemaVersion: ${String(raw.schemaVersion)}`);
   if (!isNonNegInt(data.seed) || data.seed > 0xffffffff) return fail('seed가 유효하지 않습니다.');
   const { width, height } = data;
   if (!isNonNegInt(width) || !isNonNegInt(height) || width < 4 || height < 4 || width > MAX_MAP_SIZE || height > MAX_MAP_SIZE) {
@@ -187,7 +221,7 @@ export function deserializeWorld(data: unknown): LoadResult {
         if (world.occupancy[(b.y + dy) * width + (b.x + dx)] !== 0) return fail(`buildings[${i}]가 다른 건물과 겹칩니다.`);
       }
     }
-    if (b.kind === 'miner' && world.resources[b.y * width + b.x] === 0) return fail(`buildings[${i}] 채굴기가 자원 타일 위에 있지 않습니다.`);
+    if (isMinerKind(b.kind) && world.resources[b.y * width + b.x] === 0) return fail(`buildings[${i}] 채굴기가 자원 타일 위에 있지 않습니다.`);
     if (b.kind === 'hub') {
       hubCount++;
       if (b.id !== world.hubId) return fail('허브 id가 hubId와 일치하지 않습니다.');

@@ -113,10 +113,11 @@ export function createBuilding(id: number, kind: BuildingKind, x: number, y: num
     input: {},
     output: {},
     fuelTicks: 0,
-    recipe: kind === 'assembler' ? 'gear' : null,
+    recipe: kind === 'assembler' || kind === 'electric_assembler' ? 'gear' : null,
     splitterToggle: 0,
     cooldown: 0,
     active: false,
+    inputCursor: 0,
   };
 }
 

@@ -1,6 +1,9 @@
 import {
+  CHEST_CAPACITY,
   FUEL_CAP,
   FUEL_TICKS_PER_COAL,
+  GENERATOR_FUEL_CAP,
+  GENERATOR_TICKS_PER_COAL,
   ITEM_IDS,
   MACHINE_INPUT_CAP,
   MACHINE_OUTPUT_CAP,
@@ -64,7 +67,7 @@ export function machineAccept(b: BuildingEntity, item: ItemId): boolean {
     add(b.input, item, 1);
     return true;
   }
-  if (b.kind === 'assembler') {
+  if (b.kind === 'assembler' || b.kind === 'electric_assembler') {
     const recipe = recipeOf(b);
     if (!recipe || recipe.inputs[item] === undefined) return false;
     if (count(b.input, item) >= MACHINE_INPUT_CAP) return false;
@@ -72,6 +75,39 @@ export function machineAccept(b: BuildingEntity, item: ItemId): boolean {
     return true;
   }
   return false;
+}
+
+/** 저장 상자 수락: 총량 상한 내 모든 아이템 */
+export function chestAccept(b: BuildingEntity, item: ItemId): boolean {
+  if (stackTotal(b.output) >= CHEST_CAPACITY) return false;
+  add(b.output, item, 1);
+  return true;
+}
+
+/** 발전기 수락: 석탄만, 버퍼 상한 내 */
+export function generatorAccept(b: BuildingEntity, item: ItemId): boolean {
+  if (item !== 'coal' || count(b.input, 'coal') >= GENERATOR_FUEL_CAP) return false;
+  add(b.input, 'coal', 1);
+  return true;
+}
+
+/**
+ * 발전기 1틱 연소 시도. 잔여 연소 틱이 없으면 석탄 1개를 점화한다.
+ * 연소했으면 true(이번 틱 전력 공급).
+ */
+export function burnGenerator(b: BuildingEntity): boolean {
+  if (b.fuelTicks <= 0) {
+    if (count(b.input, 'coal') <= 0) return false;
+    add(b.input, 'coal', -1);
+    b.fuelTicks += GENERATOR_TICKS_PER_COAL;
+  }
+  b.fuelTicks -= 1;
+  return true;
+}
+
+/** 발전기가 이번 틱 전력을 낼 수 있는 상태인지(연소 틱 또는 석탄 보유) */
+export function generatorHasFuel(b: BuildingEntity): boolean {
+  return b.fuelTicks > 0 || count(b.input, 'coal') > 0;
 }
 
 /** 허브 납품 처리(항상 수락) */
@@ -119,10 +155,26 @@ function canStart(b: BuildingEntity, recipe: RecipeSpec): boolean {
   return true;
 }
 
-/** 생산 설비 1틱 진행 */
-export function tickMachine(b: BuildingEntity): void {
+/**
+ * 전력 수요 판정: 이번 틱 작업을 진행할 수 있는 상태인지(입력·출력 공간 기준).
+ * 전력 소비 설비만 호출한다.
+ */
+export function wantsToWork(world: WorldState, b: BuildingEntity): boolean {
+  if (b.kind === 'electric_miner') {
+    return resourceUnder(world, b) !== null && stackTotal(b.output) < MINER_OUTPUT_CAP;
+  }
   const recipe = recipeOf(b);
-  if (!recipe) {
+  if (!recipe) return false;
+  return b.progress > 0 || canStart(b, recipe);
+}
+
+/**
+ * 생산 설비 1틱 진행.
+ * @param speed 이번 틱 진행 배율(기본 속도 × 전력 만족도). 0 이하이면 정지하며 제작을 시작하지 않는다.
+ */
+export function tickMachine(b: BuildingEntity, speed = 1): void {
+  const recipe = recipeOf(b);
+  if (!recipe || speed <= 0) {
     b.active = false;
     return;
   }
@@ -145,7 +197,7 @@ export function tickMachine(b: BuildingEntity): void {
     return;
   }
   if (needsFuel) b.fuelTicks -= 1;
-  b.progress += 1;
+  b.progress += speed;
   b.active = true;
   if (b.progress >= recipe.ticks) {
     for (const id of ITEM_IDS) {
@@ -156,10 +208,17 @@ export function tickMachine(b: BuildingEntity): void {
   }
 }
 
-/** 채굴기 1틱 진행(하부 자원 타일 채굴, 무한 매장량) */
-export function tickMiner(world: WorldState, b: BuildingEntity): void {
-  const resource = RESOURCE_BY_CODE[world.resources[b.y * world.width + b.x] ?? 0] ?? null;
-  if (!resource) {
+function resourceUnder(world: WorldState, b: BuildingEntity): ItemId | null {
+  return RESOURCE_BY_CODE[world.resources[b.y * world.width + b.x] ?? 0] ?? null;
+}
+
+/**
+ * 채굴기 1틱 진행(하부 자원 타일 채굴, 무한 매장량).
+ * @param speed 이번 틱 진행 배율(전기 채굴기 = 기본 속도 × 전력 만족도)
+ */
+export function tickMiner(world: WorldState, b: BuildingEntity, speed = 1): void {
+  const resource = resourceUnder(world, b);
+  if (!resource || speed <= 0) {
     b.active = false;
     return;
   }
@@ -168,7 +227,7 @@ export function tickMiner(world: WorldState, b: BuildingEntity): void {
     return;
   }
   b.active = true;
-  b.cooldown += 1;
+  b.cooldown += speed;
   if (b.cooldown >= MINER_INTERVAL) {
     b.cooldown = 0;
     add(b.output, resource, 1);

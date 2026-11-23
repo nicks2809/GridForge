@@ -31,10 +31,26 @@ export interface TileCoord {
 }
 
 export type ResourceType = 'iron_ore' | 'copper_ore' | 'coal';
-export type ItemId = ResourceType | 'iron_plate' | 'copper_plate' | 'gear';
-export type BuildingKind = 'belt' | 'splitter' | 'miner' | 'furnace' | 'assembler' | 'hub';
-export type RecipeId = 'smelt_iron' | 'smelt_copper' | 'gear';
-export type MachineKind = 'furnace' | 'assembler';
+export type ItemId = ResourceType | 'iron_plate' | 'copper_plate' | 'gear' | 'copper_cable' | 'circuit';
+export type BuildingKind =
+  | 'belt'
+  | 'splitter'
+  | 'tunnel_in'
+  | 'tunnel_out'
+  | 'miner'
+  | 'electric_miner'
+  | 'furnace'
+  | 'assembler'
+  | 'electric_assembler'
+  | 'chest'
+  | 'generator'
+  | 'pole'
+  | 'hub';
+export type RecipeId = 'smelt_iron' | 'smelt_copper' | 'gear' | 'copper_cable' | 'circuit';
+/** 레시피를 보유하는 생산 설비 종류 */
+export type MachineKind = 'furnace' | 'assembler' | 'electric_assembler';
+/** 레시피가 속하는 설비 계열(전기 조립기는 조립기 레시피를 공유) */
+export type RecipeClass = 'furnace' | 'assembler';
 
 export type ItemStacks = Partial<Record<ItemId, number>>;
 
@@ -66,6 +82,8 @@ export interface BuildingEntity {
   cooldown: number;
   /** 직전 틱 가동 여부(렌더링 전용 표시값) */
   active: boolean;
+  /** 벨트/지하 입구 합류 라운드로빈 커서: 다음 우선 입력 측 방향(0..3) */
+  inputCursor: Direction;
 }
 
 export interface HubStats {
@@ -93,8 +111,23 @@ export interface WorldState {
   stats: HubStats;
 }
 
+/** v1 세이브의 건물 레코드(inputCursor 없음, v1 아이템/건물만 존재) */
+export type BuildingEntityV1 = Omit<BuildingEntity, 'inputCursor'>;
+
 export interface SaveSnapshotV1 {
   schemaVersion: 1;
+  seed: number;
+  width: number;
+  height: number;
+  tick: number;
+  nextId: number;
+  hubId: number;
+  buildings: BuildingEntityV1[];
+  stats: HubStats;
+}
+
+export interface SaveSnapshotV2 {
+  schemaVersion: 2;
   seed: number;
   width: number;
   height: number;

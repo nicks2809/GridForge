@@ -73,3 +73,55 @@ export function buildGearLine(engine: SimulationEngine): void {
   mustPlace(engine, 'assembler', 14, y, 1);
   beltLine(engine, 15, y, 1, 16);
 }
+
+/**
+ * 허브 둘레에 전기 채굴기 6기(수요 6×4 = 24)를 허브 방향으로 배치하고,
+ * 전신주 2개와 석탄 채굴기가 직접 공급하는 발전기(기당 12)를 generators개 연결한다.
+ * 발전기 1기 → 만족도 0.5, 2기 → 1.0. 자원 타일은 테스트 전용 강제 지정(세이브 불가).
+ */
+export function buildPoweredHubLine(engine: SimulationEngine, generators: 1 | 2): void {
+  const miners: Array<[number, number, Direction]> = [
+    [30, 31, 1],
+    [30, 32, 1],
+    [33, 31, 3],
+    [33, 32, 3],
+    [31, 30, 2],
+    [32, 30, 2],
+  ];
+  for (const [x, y, d] of miners) {
+    setResource(engine, x, y, 'iron_ore');
+    mustPlace(engine, 'electric_miner', x, y, d);
+  }
+  mustPlace(engine, 'pole', 30, 30, 0);
+  mustPlace(engine, 'pole', 33, 30, 0);
+  for (let i = 0; i < generators; i++) {
+    const y = 30 - i;
+    setResource(engine, 27, y, 'coal');
+    mustPlace(engine, 'miner', 27, y, 1);
+    mustPlace(engine, 'generator', 28, y, 0);
+  }
+}
+
+/** 강제 자원 지정 없이 실제 지형의 철광석 타일에 전기 채굴기 → 상자 + 전신주 + 발전기(석탄 5) 구성 */
+export function buildRealTerrainPowered(engine: SimulationEngine): void {
+  const { width, height } = engine.world;
+  for (let y = 0; y + 1 < height; y++) {
+    for (let x = 0; x + 1 < width; x++) {
+      if (engine.resourceAt(x, y) !== 'iron_ore') continue;
+      const free = [
+        [x, y],
+        [x + 1, y],
+        [x, y + 1],
+        [x + 1, y + 1],
+      ].every(([tx, ty]) => engine.getBuildingAt(tx!, ty!) === null);
+      if (!free) continue;
+      mustPlace(engine, 'electric_miner', x, y, 1);
+      mustPlace(engine, 'chest', x + 1, y, 1);
+      mustPlace(engine, 'pole', x, y + 1, 0);
+      mustPlace(engine, 'generator', x + 1, y + 1, 0);
+      for (let i = 0; i < 5; i++) engine.insertItem(x + 1, y + 1, 'coal');
+      return;
+    }
+  }
+  throw new Error('iron tile not found');
+}

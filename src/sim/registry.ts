@@ -1,4 +1,4 @@
-import type { BuildingKind, ItemId, ItemStacks, MachineKind, RecipeId, ResourceType } from './types';
+import type { BuildingKind, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResourceType } from './types';
 
 /** 고정 시뮬레이션 틱 속도 */
 export const TPS = 20;
@@ -22,11 +22,25 @@ export const FUEL_TICKS_PER_COAL = 128;
 export const STATS_BUCKET_TICKS = TPS;
 export const STATS_BUCKET_COUNT = 60;
 
+/** 저장 상자 총 보관 상한(아이템 종류 합계) */
+export const CHEST_CAPACITY = 48;
+/** 지하 벨트 입구-출구 사이 최대 지하 칸 수(입구-출구 거리 최대 = 이 값 + 1) */
+export const TUNNEL_MAX_GAP = 4;
+
+/** 전신주 배선 반경(전신주 간 유클리드 거리 상한, 타일) */
+export const POLE_WIRE_RANGE = 6;
+/** 전신주 공급 영역 반경(Chebyshev, 2 = 5×5) */
+export const POLE_SUPPLY_RADIUS = 2;
+/** 발전기 석탄 1개당 발전 틱 */
+export const GENERATOR_TICKS_PER_COAL = 160;
+/** 발전기 석탄 버퍼 상한 */
+export const GENERATOR_FUEL_CAP = 5;
+
 export interface ItemSpec {
   id: ItemId;
   name: string;
   color: string;
-  shape: 'ore' | 'plate' | 'gear';
+  shape: 'ore' | 'plate' | 'gear' | 'cable' | 'circuit';
 }
 
 export const ITEM_IDS: readonly ItemId[] = [
@@ -36,6 +50,8 @@ export const ITEM_IDS: readonly ItemId[] = [
   'iron_plate',
   'copper_plate',
   'gear',
+  'copper_cable',
+  'circuit',
 ];
 
 export const ITEMS: Readonly<Record<ItemId, ItemSpec>> = {
@@ -45,6 +61,8 @@ export const ITEMS: Readonly<Record<ItemId, ItemSpec>> = {
   iron_plate: { id: 'iron_plate', name: '철판', color: '#d3dce6', shape: 'plate' },
   copper_plate: { id: 'copper_plate', name: '구리판', color: '#f2a65e', shape: 'plate' },
   gear: { id: 'gear', name: '톱니바퀴', color: '#a9b4be', shape: 'gear' },
+  copper_cable: { id: 'copper_cable', name: '구리선', color: '#e8913f', shape: 'cable' },
+  circuit: { id: 'circuit', name: '회로', color: '#4caf6a', shape: 'circuit' },
 };
 
 export function isItemId(v: unknown): v is ItemId {
@@ -61,7 +79,7 @@ export function resourceCode(type: ResourceType): number {
 export interface RecipeSpec {
   id: RecipeId;
   name: string;
-  machine: MachineKind;
+  machine: RecipeClass;
   inputs: ItemStacks;
   outputs: ItemStacks;
   ticks: number;
@@ -92,16 +110,38 @@ export const RECIPES: Readonly<Record<RecipeId, RecipeSpec>> = {
     outputs: { gear: 1 },
     ticks: 40,
   },
+  copper_cable: {
+    id: 'copper_cable',
+    name: '구리선 조립',
+    machine: 'assembler',
+    inputs: { copper_plate: 1 },
+    outputs: { copper_cable: 2 },
+    ticks: 20,
+  },
+  circuit: {
+    id: 'circuit',
+    name: '회로 조립',
+    machine: 'assembler',
+    inputs: { iron_plate: 1, copper_cable: 3 },
+    outputs: { circuit: 1 },
+    ticks: 60,
+  },
 };
 
-export const RECIPE_IDS: readonly RecipeId[] = ['smelt_iron', 'smelt_copper', 'gear'];
+export const RECIPE_IDS: readonly RecipeId[] = ['smelt_iron', 'smelt_copper', 'gear', 'copper_cable', 'circuit'];
 
 export function isRecipeId(v: unknown): v is RecipeId {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(RECIPES, v);
 }
 
+/** 설비 종류 → 레시피 계열(전기 조립기는 조립기 레시피 공유) */
+export function recipeClassOf(kind: MachineKind): RecipeClass {
+  return kind === 'furnace' ? 'furnace' : 'assembler';
+}
+
 export function recipesFor(machine: MachineKind): RecipeSpec[] {
-  return RECIPE_IDS.map((id) => RECIPES[id]).filter((r) => r.machine === machine);
+  const cls = recipeClassOf(machine);
+  return RECIPE_IDS.map((id) => RECIPES[id]).filter((r) => r.machine === cls);
 }
 
 export interface BuildingSpec {
@@ -113,6 +153,12 @@ export interface BuildingSpec {
   removable: boolean;
   rotatable: boolean;
   description: string;
+  /** 전력 소비량(틱당 전력 단위, 0 = 비전력 설비) */
+  powerDemand: number;
+  /** 전력 생산량(가동 시 틱당 전력 단위) */
+  powerSupply: number;
+  /** 기본 작업 속도 배율(만족도 1 기준) */
+  speed: number;
 }
 
 export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
@@ -124,7 +170,10 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     placeable: true,
     removable: true,
     rotatable: true,
-    description: '아이템을 진행 방향으로 운송합니다. 뒤/옆에서 입력받습니다.',
+    description: '아이템을 진행 방향으로 운송합니다. 뒤/옆에서 입력받으며 합류는 라운드로빈입니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
   },
   splitter: {
     kind: 'splitter',
@@ -135,6 +184,35 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: true,
     rotatable: true,
     description: '뒤쪽 입력을 좌/우로 번갈아 분배합니다(한쪽이 막히면 다른 쪽).',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  tunnel_in: {
+    kind: 'tunnel_in',
+    name: '지하 벨트 입구',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '진행 방향 최대 4칸 아래를 지나 같은 방향의 출구로 아이템을 보냅니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  tunnel_out: {
+    kind: 'tunnel_out',
+    name: '지하 벨트 출구',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '연결된 입구에서 온 아이템만 받아 정면으로 내보냅니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
   },
   miner: {
     kind: 'miner',
@@ -145,6 +223,22 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: true,
     rotatable: true,
     description: '자원 타일 위에서만 설치 가능. 정면으로 광물을 배출합니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  electric_miner: {
+    kind: 'electric_miner',
+    name: '전기 채굴기',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '전력(4)을 소비해 2배 속도로 채굴합니다. 자원 타일 위에만 설치, 전신주 공급 영역 필요.',
+    powerDemand: 4,
+    powerSupply: 0,
+    speed: 2,
   },
   furnace: {
     kind: 'furnace',
@@ -155,6 +249,9 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: true,
     rotatable: true,
     description: '광석을 판으로 제련합니다. 석탄 연료 필요. 모든 면에서 입력, 정면으로 출력.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
   },
   assembler: {
     kind: 'assembler',
@@ -165,6 +262,61 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: true,
     rotatable: true,
     description: '판을 부품으로 조립합니다. 모든 면에서 입력, 정면으로 출력.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  electric_assembler: {
+    kind: 'electric_assembler',
+    name: '전기 조립기',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '전력(6)을 소비해 1.5배 속도로 조립합니다. 전신주 공급 영역 필요.',
+    powerDemand: 6,
+    powerSupply: 0,
+    speed: 1.5,
+  },
+  chest: {
+    kind: 'chest',
+    name: '저장 상자',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: `모든 면에서 받아 최대 ${CHEST_CAPACITY}개를 보관하고 정면으로 내보냅니다(버퍼).`,
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  generator: {
+    kind: 'generator',
+    name: '석탄 발전기',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: false,
+    description: '석탄을 태워 전력 12를 공급합니다. 전신주 공급 영역 안에 설치하세요.',
+    powerDemand: 0,
+    powerSupply: 12,
+    speed: 1,
+  },
+  pole: {
+    kind: 'pole',
+    name: '전신주',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: false,
+    description: `반경 ${POLE_WIRE_RANGE}칸 내 전신주와 연결되고, 주변 5×5 영역에 전력을 공급합니다.`,
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
   },
   hub: {
     kind: 'hub',
@@ -175,6 +327,9 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: false,
     rotatable: false,
     description: '모든 아이템을 납품받는 중앙 기지입니다(철거 불가).',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
   },
 };
 
@@ -183,12 +338,40 @@ export function isBuildingKind(v: unknown): v is BuildingKind {
 }
 
 export function isMachineKind(kind: BuildingKind): kind is MachineKind {
-  return kind === 'furnace' || kind === 'assembler';
+  return kind === 'furnace' || kind === 'assembler' || kind === 'electric_assembler';
 }
 
+export function isMinerKind(kind: BuildingKind): boolean {
+  return kind === 'miner' || kind === 'electric_miner';
+}
+
+/** 운송 노드(아이템 1개를 진행도와 함께 운반) */
 export function isTransportKind(kind: BuildingKind): boolean {
-  return kind === 'belt' || kind === 'splitter';
+  return kind === 'belt' || kind === 'splitter' || kind === 'tunnel_in' || kind === 'tunnel_out';
 }
 
-/** 툴바에서 배치 가능한 건물 목록(단축키 1~5 순서) */
-export const BUILDABLE_KINDS: readonly BuildingKind[] = ['belt', 'splitter', 'miner', 'furnace', 'assembler'];
+/** 출력 버퍼에서 정면으로 배출하는 건물 */
+export function isOutputKind(kind: BuildingKind): boolean {
+  return isMinerKind(kind) || isMachineKind(kind) || kind === 'chest';
+}
+
+/** 전력을 소비하는 건물 */
+export function isPowerConsumer(kind: BuildingKind): boolean {
+  return BUILDINGS[kind].powerDemand > 0;
+}
+
+/** 배치 가능한 건물 목록(툴바 순서) */
+export const BUILDABLE_KINDS: readonly BuildingKind[] = [
+  'belt',
+  'splitter',
+  'tunnel_in',
+  'tunnel_out',
+  'chest',
+  'miner',
+  'furnace',
+  'assembler',
+  'electric_miner',
+  'electric_assembler',
+  'generator',
+  'pole',
+];

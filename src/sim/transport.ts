@@ -1,5 +1,5 @@
-import { machineAccept, hubAccept } from './production';
-import { BELT_SPEED, isMachineKind } from './registry';
+import { chestAccept, generatorAccept, hubAccept, machineAccept, peekOutput } from './production';
+import { BELT_SPEED, TUNNEL_MAX_GAP, isMachineKind, isOutputKind, isTransportKind } from './registry';
 import { DX, DY, rotateCCW, rotateCW } from './types';
 import type { BuildingEntity, Direction, ItemId, WorldState } from './types';
 
@@ -9,9 +9,10 @@ const DONE = 2;
 /**
  * 틱 단위 운송 해석기.
  *
- * - 각 운송 노드(belt/splitter)는 틱당 정확히 한 번만 해석된다(이동 1회 보장).
+ * - 각 운송 노드(belt/splitter/tunnel_in/tunnel_out)는 틱당 정확히 한 번만 해석된다(이동 1회 보장).
  * - 하류 노드를 먼저 해석하는 재귀 방식으로 한 틱 안에서 연속 체인이 함께 전진한다.
  * - 모든 칸이 가득 찬 순수 벨트 순환 루프는 동시 회전으로 처리해 교착과 복제를 방지한다.
+ * - 빈 벨트/지하 입구로의 합류는 목표의 inputCursor 기준 라운드로빈으로 중재한다.
  */
 export class TransportSolver {
   private readonly marks = new Map<number, number>();
@@ -24,7 +25,7 @@ export class TransportSolver {
     const list = this.world.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if ((b.kind === 'belt' || b.kind === 'splitter') && b.item !== null && b.progress < 1) {
+      if (b.item !== null && b.progress < 1 && isTransportKind(b.kind)) {
         b.progress = Math.min(1, b.progress + BELT_SPEED);
       }
     }
@@ -37,7 +38,7 @@ export class TransportSolver {
     const list = this.world.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if ((b.kind === 'belt' || b.kind === 'splitter') && !this.marks.has(b.id)) {
+      if (isTransportKind(b.kind) && !this.marks.has(b.id)) {
         this.resolve(b);
       }
     }
@@ -50,34 +51,33 @@ export class TransportSolver {
     }
     this.marks.set(b.id, VISITING);
     this.stack.push(b);
-    if (b.kind === 'belt') {
-      this.tryPush(b, b.dir);
-    } else {
+    if (b.kind === 'splitter') {
       const left = rotateCCW(b.dir);
       const right = rotateCW(b.dir);
       const first = b.splitterToggle === 0 ? left : right;
       const second = b.splitterToggle === 0 ? right : left;
-      if (this.tryPush(b, first)) {
+      if (this.tryPushDir(b, first)) {
         b.splitterToggle = first === left ? 1 : 0;
-      } else if (this.tryPush(b, second)) {
+      } else if (this.tryPushDir(b, second)) {
         b.splitterToggle = second === left ? 1 : 0;
       }
+    } else if (b.kind === 'tunnel_in') {
+      const exit = tunnelPartner(this.world, b);
+      if (exit) this.tryPushTo(b, exit);
+    } else {
+      this.tryPushDir(b, b.dir);
     }
     this.stack.pop();
     this.marks.set(b.id, DONE);
   }
 
-  private tryPush(b: BuildingEntity, dir: Direction): boolean {
-    const w = this.world;
-    const tx = b.x + DX[dir]!;
-    const ty = b.y + DY[dir]!;
-    if (tx < 0 || ty < 0 || tx >= w.width || ty >= w.height) return false;
-    const tid = w.occupancy[ty * w.width + tx]!;
-    if (tid === 0) return false;
-    const target = w.buildings.get(tid);
-    if (!target) return false;
+  private tryPushDir(b: BuildingEntity, dir: Direction): boolean {
+    const target = buildingAt(this.world, b.x + DX[dir]!, b.y + DY[dir]!);
+    return target !== null && this.tryPushTo(b, target);
+  }
 
-    if (target.kind === 'belt' || target.kind === 'splitter') {
+  private tryPushTo(b: BuildingEntity, target: BuildingEntity): boolean {
+    if (isTransportKind(target.kind)) {
       const mark = this.marks.get(target.id);
       if (mark === undefined) {
         this.resolve(target);
@@ -90,7 +90,8 @@ export class TransportSolver {
 
     const item = b.item;
     if (item === null) return false;
-    if (acceptItem(w, target, item, b.x, b.y)) {
+    if (!mayFeed(this.world, b, target, this.marks)) return false;
+    if (acceptItem(this.world, target, item, b.x, b.y)) {
       b.item = null;
       b.progress = 0;
       return true;
@@ -110,7 +111,7 @@ export class TransportSolver {
     for (let i = start; i < this.stack.length; i++) {
       const cur = this.stack[i]!;
       const next = i + 1 < this.stack.length ? this.stack[i + 1]! : target;
-      if (cur.kind !== 'belt' || cur.item === null) return false;
+      if (cur.kind !== 'belt' || next.kind !== 'belt' || cur.item === null) return false;
       if (!beltAcceptsFrom(next, cur.x, cur.y)) return false;
     }
     const last = this.stack[this.stack.length - 1]!;
@@ -128,7 +129,13 @@ export class TransportSolver {
   }
 }
 
-/** 벨트가 (fromX, fromY) 타일로부터 입력을 받을 수 있는지(정면 입력 금지) */
+function buildingAt(world: WorldState, x: number, y: number): BuildingEntity | null {
+  if (x < 0 || y < 0 || x >= world.width || y >= world.height) return null;
+  const id = world.occupancy[y * world.width + x]!;
+  return id === 0 ? null : (world.buildings.get(id) ?? null);
+}
+
+/** 벨트형 노드가 (fromX, fromY) 타일로부터 입력을 받을 수 있는지(정면 입력 금지) */
 function beltAcceptsFrom(belt: BuildingEntity, fromX: number, fromY: number): boolean {
   const frontX = belt.x + DX[belt.dir]!;
   const frontY = belt.y + DY[belt.dir]!;
@@ -140,6 +147,88 @@ function splitterAcceptsFrom(s: BuildingEntity, fromX: number, fromY: number): b
   const backX = s.x - DX[s.dir]!;
   const backY = s.y - DY[s.dir]!;
   return fromX === backX && fromY === backY;
+}
+
+/** target 기준 (x, y)가 인접한 방향(0..3), 인접하지 않으면 -1 */
+function sideOf(target: BuildingEntity, x: number, y: number): number {
+  for (let d = 0; d < 4; d++) {
+    if (target.x + DX[d]! === x && target.y + DY[d]! === y) return d;
+  }
+  return -1;
+}
+
+/**
+ * 지하 벨트 입구의 연결 출구: 진행 방향 1..(TUNNEL_MAX_GAP+1)칸 내 같은 방향의 첫 출구.
+ * 같은 방향 입구를 먼저 만나면 연결하지 않는다(출구 공유 방지).
+ */
+export function tunnelPartner(world: WorldState, entrance: BuildingEntity): BuildingEntity | null {
+  for (let d = 1; d <= TUNNEL_MAX_GAP + 1; d++) {
+    const b = buildingAt(world, entrance.x + DX[entrance.dir]! * d, entrance.y + DY[entrance.dir]! * d);
+    if (!b || b.dir !== entrance.dir) continue;
+    if (b.kind === 'tunnel_out') return b;
+    if (b.kind === 'tunnel_in') return null;
+  }
+  return null;
+}
+
+/** 지하 벨트 출구의 연결 입구(tunnelPartner와 대칭 규칙) */
+export function tunnelEntranceOf(world: WorldState, exit: BuildingEntity): BuildingEntity | null {
+  for (let d = 1; d <= TUNNEL_MAX_GAP + 1; d++) {
+    const b = buildingAt(world, exit.x - DX[exit.dir]! * d, exit.y - DY[exit.dir]! * d);
+    if (!b || b.dir !== exit.dir) continue;
+    if (b.kind === 'tunnel_in') return b;
+    if (b.kind === 'tunnel_out') return null;
+  }
+  return null;
+}
+
+/** n이 target 타일로 아이템을 내보내는 위치/방향인지 */
+function outputsInto(n: BuildingEntity, target: BuildingEntity): boolean {
+  if (n.kind === 'splitter') {
+    const l = rotateCCW(n.dir);
+    const r = rotateCW(n.dir);
+    return (n.x + DX[l]! === target.x && n.y + DY[l]! === target.y) || (n.x + DX[r]! === target.x && n.y + DY[r]! === target.y);
+  }
+  if (n.kind === 'tunnel_in' || n.kind === 'hub') return false;
+  return n.x + DX[n.dir]! === target.x && n.y + DY[n.dir]! === target.y;
+}
+
+/**
+ * 합류 중재 대상 공급원 판정.
+ * - 운송 단계(marks 존재): 아직 해석되지 않은 준비된 운송 노드 + 출력 버퍼 보유 설비
+ * - 배출 단계(marks = null): 출력 버퍼 보유 설비만
+ */
+function isReadyFeeder(n: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
+  if (!outputsInto(n, target)) return false;
+  if (isTransportKind(n.kind)) {
+    if (marks === null || marks.has(n.id)) return false;
+    return n.item !== null && n.progress >= 1;
+  }
+  return isOutputKind(n.kind) && peekOutput(n) !== null;
+}
+
+/**
+ * 라운드로빈 합류 중재: 빈 벨트/지하 입구에 대해 inputCursor부터 순회하여
+ * src보다 앞선 순번의 준비된 공급원이 있으면 양보(false)한다.
+ */
+function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
+  if ((target.kind !== 'belt' && target.kind !== 'tunnel_in') || target.item !== null) return true;
+  const srcSide = sideOf(target, src.x, src.y);
+  if (srcSide < 0) return true;
+  for (let k = 0; k < 4; k++) {
+    const side = (target.inputCursor + k) & 3;
+    if (side === target.dir) continue;
+    if (side === srcSide) return true;
+    const n = buildingAt(world, target.x + DX[side]!, target.y + DY[side]!);
+    if (n && n !== src && isReadyFeeder(n, target, marks)) return false;
+  }
+  return true;
+}
+
+/** 수락 성공 시 다음 우선 입력 측을 갱신한다. */
+function advanceCursor(target: BuildingEntity, fromX: number, fromY: number): void {
+  const side = sideOf(target, fromX, fromY);
+  if (side >= 0) target.inputCursor = ((side + 1) & 3) as Direction;
 }
 
 /**
@@ -155,10 +244,20 @@ export function acceptItem(
 ): boolean {
   switch (target.kind) {
     case 'belt':
+    case 'tunnel_in':
       if (target.item !== null || !beltAcceptsFrom(target, fromX, fromY)) return false;
       target.item = item;
       target.progress = 0;
+      advanceCursor(target, fromX, fromY);
       return true;
+    case 'tunnel_out': {
+      if (target.item !== null) return false;
+      const entrance = tunnelEntranceOf(world, target);
+      if (!entrance || entrance.x !== fromX || entrance.y !== fromY) return false;
+      target.item = item;
+      target.progress = 0;
+      return true;
+    }
     case 'splitter':
       if (target.item !== null || !splitterAcceptsFrom(target, fromX, fromY)) return false;
       target.item = item;
@@ -166,21 +265,23 @@ export function acceptItem(
       return true;
     case 'hub':
       return hubAccept(world, item);
+    case 'chest':
+      return chestAccept(target, item);
+    case 'generator':
+      return generatorAccept(target, item);
     case 'miner':
+    case 'electric_miner':
+    case 'pole':
       return false;
     default:
       return isMachineKind(target.kind) ? machineAccept(target, item) : false;
   }
 }
 
-/** 채굴기/생산 설비의 정면 타일로 아이템 배출을 시도한다. */
+/** 채굴기/생산 설비/상자의 정면 타일로 아이템 배출을 시도한다(합류 라운드로빈 적용). */
 export function pushToFront(world: WorldState, b: BuildingEntity, item: ItemId): boolean {
-  const tx = b.x + DX[b.dir]!;
-  const ty = b.y + DY[b.dir]!;
-  if (tx < 0 || ty < 0 || tx >= world.width || ty >= world.height) return false;
-  const tid = world.occupancy[ty * world.width + tx]!;
-  if (tid === 0) return false;
-  const target = world.buildings.get(tid);
+  const target = buildingAt(world, b.x + DX[b.dir]!, b.y + DY[b.dir]!);
   if (!target) return false;
+  if (!mayFeed(world, b, target, null)) return false;
   return acceptItem(world, target, item, b.x, b.y);
 }

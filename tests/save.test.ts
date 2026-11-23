@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { beltLoop, newEngine } from './helpers';
+import { migrateV1toV2 } from '../src/sim/save';
+import { beltLoop, buildRealTerrainPowered, newEngine } from './helpers';
+// v1 코드(커밋 94dd540)로 실제 생성한 세이브(시드 2024, tick 613)
+import v1Json from './fixtures/save-v1.json?raw';
 
 /**
  * 시드 지형(강제 자원 지정 없이)만으로 생산 라인을 구성한다.
@@ -59,7 +62,7 @@ describe('save', () => {
     const cases: Array<[string, (d: any) => unknown]> = [
       ['null', () => null],
       ['빈 객체', () => ({})],
-      ['스키마 버전 불일치', (d) => ({ ...d, schemaVersion: 2 })],
+      ['스키마 버전 불일치', (d) => ({ ...d, schemaVersion: 99 })],
       ['음수 tick', (d) => ({ ...d, tick: -1 })],
       ['알 수 없는 건물 종류', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: 99, kind: 'laser' }], nextId: 100 })],
       ['맵 범위 초과', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: 2, kind: 'belt', x: 64, y: 0 }], nextId: 3 })],
@@ -68,6 +71,12 @@ describe('save', () => {
       ['중복 id', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], kind: 'belt', x: 0, y: 0 }] })],
       ['알 수 없는 아이템', (d) => ({ ...d, buildings: [{ ...d.buildings[0], input: { plutonium: 1 } }] })],
       ['통계 버킷 길이 오류', (d) => ({ ...d, stats: { ...d.stats, buckets: { ...d.stats.buckets, gear: [1, 2] } } })],
+      ['inputCursor 범위 초과', (d) => ({ ...d, buildings: [{ ...d.buildings[0], inputCursor: 4 }] })],
+      ['inputCursor 누락(v2)', (d) => ({ ...d, buildings: [{ ...d.buildings[0], inputCursor: undefined }] })],
+      ['음수 cooldown', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: 2, kind: 'belt', x: 0, y: 0, cooldown: -0.5 }], nextId: 3 })],
+      ['신규 통계 항목 누락(v2)', (d) => ({ ...d, stats: { ...d.stats, delivered: { ...d.stats.delivered, circuit: undefined } } })],
+      ['레시피-건물 계열 불일치', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: 2, kind: 'electric_assembler', x: 0, y: 0, recipe: 'smelt_iron' }], nextId: 3 })],
+      ['자원 없는 전기 채굴기', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: 2, kind: 'electric_miner', x: 31, y: 29 }], nextId: 3 })],
     ];
     for (const [name, mutate] of cases) {
       it(name, () => {
@@ -81,5 +90,81 @@ describe('save', () => {
       const r = SimulationEngine.fromJSON('{not json');
       expect(r.ok).toBe(false);
     });
+  });
+
+  describe('v1 → v2 마이그레이션', () => {
+    it('픽스처는 v1 형식이다(inputCursor·신규 아이템 통계 없음)', () => {
+      const raw = JSON.parse(v1Json);
+      expect(raw.schemaVersion).toBe(1);
+      expect(raw.buildings.every((b: Record<string, unknown>) => !('inputCursor' in b))).toBe(true);
+      expect('circuit' in raw.stats.delivered).toBe(false);
+    });
+
+    it('migrateV1toV2는 입력을 변경하지 않는 순수 함수다', () => {
+      const raw = JSON.parse(v1Json);
+      const before = JSON.stringify(raw);
+      const migrated = migrateV1toV2(raw);
+      expect(JSON.stringify(raw)).toBe(before);
+      expect(migrated.schemaVersion).toBe(2);
+      expect((migrated.buildings as Array<Record<string, unknown>>).every((b) => b.inputCursor === 0)).toBe(true);
+      const stats = migrated.stats as { delivered: Record<string, number>; buckets: Record<string, number[]> };
+      expect(stats.delivered.copper_cable).toBe(0);
+      expect(stats.buckets.circuit).toHaveLength(60);
+      expect(stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
+    });
+
+    it('v1 세이브를 불러와 상태를 보존하고 v2로 재저장·재로드 후 동일하게 진행한다', () => {
+      const raw = JSON.parse(v1Json);
+      const r = SimulationEngine.fromJSON(v1Json);
+      if (!r.ok) throw new Error(r.error);
+      const e = r.engine;
+      expect(e.tick).toBe(raw.tick);
+      expect(e.world.buildingList.length).toBe(raw.buildings.length);
+      expect(e.world.stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
+      const heldV1 = raw.buildings.reduce(
+        (s: number, b: { item: string | null; input: Record<string, number>; output: Record<string, number> }) =>
+          s + (b.item ? 1 : 0) + Object.values(b.input).reduce((a, n) => a + n, 0) + Object.values(b.output).reduce((a, n) => a + n, 0),
+        0,
+      );
+      expect(e.countHeldItems()).toBe(heldV1);
+
+      const v2Json = JSON.stringify(e.serialize());
+      expect(JSON.parse(v2Json).schemaVersion).toBe(2);
+      const r2 = SimulationEngine.fromJSON(v2Json);
+      if (!r2.ok) throw new Error(r2.error);
+      e.stepMany(1200);
+      r2.engine.stepMany(1200);
+      expect(JSON.stringify(r2.engine.serialize())).toBe(JSON.stringify(e.serialize()));
+      // 기존 생산 라인이 계속 동작(톱니바퀴 생산)
+      const gears = e.world.buildingList.reduce((s, b) => s + (b.item === 'gear' ? 1 : 0) + (b.output.gear ?? 0), 0);
+      expect(gears).toBeGreaterThan(0);
+    });
+
+    it('손상된 v1 세이브는 마이그레이션 후에도 거부된다', () => {
+      const raw = JSON.parse(v1Json);
+      raw.buildings[1].kind = 'laser';
+      expect(SimulationEngine.fromSnapshot(raw).ok).toBe(false);
+    });
+  });
+
+  it('전력·지하 벨트·상자를 포함한 월드도 저장 후 동일하게 진행한다', () => {
+    const a = newEngine(777);
+    a.place('tunnel_in', 5, 5, 1);
+    a.place('tunnel_out', 9, 5, 1);
+    a.place('belt', 10, 5, 1);
+    a.place('chest', 11, 5, 1);
+    a.place('belt', 4, 5, 1);
+    a.place('belt', 5, 4, 2); // 측면 합류(라운드로빈 커서 상태 포함)
+    a.insertItem(4, 5, 'iron_plate');
+    a.insertItem(5, 4, 'copper_plate');
+    buildRealTerrainPowered(a);
+    a.stepMany(321);
+    const json = JSON.stringify(a.serialize());
+    const r = SimulationEngine.fromJSON(json);
+    if (!r.ok) throw new Error(r.error);
+    expect(JSON.stringify(r.engine.serialize())).toBe(json);
+    a.stepMany(900);
+    r.engine.stepMany(900);
+    expect(JSON.stringify(r.engine.serialize())).toBe(JSON.stringify(a.serialize()));
   });
 });
