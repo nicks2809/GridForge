@@ -5,11 +5,73 @@ import type { BuildingKind, Direction } from '../sim/types';
 import type { Camera } from '../render/camera';
 
 export type Tool = BuildingKind | 'remove' | null;
-/** 툴바에 노출되는 도구 식별자 */
-export type ToolId = 'belt' | 'splitter' | 'miner' | 'furnace' | 'assembler' | 'remove';
+/** 툴바에 노출되는 도구 식별자('tunnel'은 입구/출구 자동 교대 도구) */
+export type ToolId =
+  | 'belt'
+  | 'splitter'
+  | 'tunnel'
+  | 'chest'
+  | 'miner'
+  | 'furnace'
+  | 'assembler'
+  | 'electric_miner'
+  | 'electric_assembler'
+  | 'generator'
+  | 'pole'
+  | 'remove';
 
-/** 단축키 1~6 순서 */
-export const TOOL_ORDER: readonly ToolId[] = ['belt', 'splitter', 'miner', 'furnace', 'assembler', 'remove'];
+/** 툴바 순서 */
+export const TOOL_ORDER: readonly ToolId[] = [
+  'belt',
+  'splitter',
+  'tunnel',
+  'chest',
+  'miner',
+  'furnace',
+  'assembler',
+  'electric_miner',
+  'electric_assembler',
+  'generator',
+  'pole',
+  'remove',
+];
+
+/** 도구별 단축키(KeyboardEvent.code) */
+export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
+  belt: 'Digit1',
+  splitter: 'Digit2',
+  tunnel: 'Digit3',
+  chest: 'Digit4',
+  miner: 'Digit5',
+  furnace: 'Digit6',
+  assembler: 'Digit7',
+  electric_miner: 'Digit8',
+  electric_assembler: 'Digit9',
+  generator: 'KeyG',
+  pole: 'KeyP',
+  remove: 'KeyX',
+};
+
+/** 단축키 표시 문자열(Digit1 → 1, KeyG → G) */
+export function toolKeyLabel(tool: ToolId): string {
+  const code = TOOL_KEYS[tool];
+  return code.startsWith('Digit') ? code.slice(5) : code.slice(3);
+}
+
+/** 도구 식별자 → 실제 배치 도구(지하 벨트는 입구부터 시작) */
+export function toolFromId(id: ToolId): Tool {
+  return id === 'tunnel' ? 'tunnel_in' : id;
+}
+
+/** 현재 도구가 해당 툴바 버튼에 해당하는지 */
+export function toolMatches(tool: Tool, id: ToolId): boolean {
+  if (id === 'tunnel') return tool === 'tunnel_in' || tool === 'tunnel_out';
+  return tool === id;
+}
+
+function isTunnelTool(tool: Tool): boolean {
+  return tool === 'tunnel_in' || tool === 'tunnel_out';
+}
 
 export interface InteractionState {
   tool: Tool;
@@ -151,6 +213,11 @@ export class InputController {
     this.dragMode = 'place';
     const r = this.getEngine().place(tool, x, y, this.state.dir);
     if (!r.ok) this.cb.onToast(r.reason);
+    else if (isTunnelTool(tool)) {
+      // 지하 벨트: 입구 배치 후 출구, 출구 배치 후 다시 입구(드래그 연속 배치 없음)
+      this.state.tool = tool === 'tunnel_in' ? 'tunnel_out' : 'tunnel_in';
+    }
+    if (isTunnelTool(tool)) this.dragMode = 'none';
     this.cb.onChange();
   }
 
@@ -221,10 +288,9 @@ export class InputController {
     const code = e.code;
     if (code.startsWith('Arrow') || code === 'Space') e.preventDefault();
     this.keys.add(code);
-    if (code.startsWith('Digit')) {
-      const idx = Number(code.slice(5)) - 1;
-      const tool = TOOL_ORDER[idx];
-      if (tool !== undefined) this.setTool(this.state.tool === tool ? null : tool);
+    for (const id of TOOL_ORDER) {
+      if (TOOL_KEYS[id] !== code) continue;
+      this.setTool(toolMatches(this.state.tool, id) ? null : toolFromId(id));
       return;
     }
     switch (code) {

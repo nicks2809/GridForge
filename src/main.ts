@@ -3,11 +3,13 @@ import { SimulationEngine } from './sim/engine';
 import { TICK_MS } from './sim/registry';
 import { Camera } from './render/camera';
 import { Renderer } from './render/renderer';
-import { InputController } from './input/controller';
+import { InputController, toolFromId, toolMatches } from './input/controller';
 import type { InteractionState } from './input/controller';
 import { Hud, SPEEDS } from './ui/hud';
 
-const SAVE_KEY = 'gridforge.save.v1';
+const SAVE_KEY = 'gridforge.save.v2';
+/** 1주차 세이브 키(읽기 전용 폴백: 불러오면 v2로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
+const LEGACY_SAVE_KEY = 'gridforge.save.v1';
 const AUTOSAVE_MS = 10_000;
 const HUD_INTERVAL_MS = 200;
 /** 백그라운드 탭 복귀 시 시간 폭주 방지 상한(1배속 기준 5틱) */
@@ -62,7 +64,7 @@ class App {
     });
 
     this.hud = new Hud({
-      onTool: (tool) => this.controller.setTool(this.state.tool === tool ? null : tool),
+      onTool: (id) => this.controller.setTool(toolMatches(this.state.tool, id) ? null : toolFromId(id)),
       onTogglePause: () => this.togglePause(),
       onSpeed: (sp) => {
         this.state.speed = sp;
@@ -102,14 +104,19 @@ class App {
 
   private loadSaved(): { engine: SimulationEngine; message?: string } {
     let raw: string | null = null;
+    let legacy = false;
     try {
       raw = localStorage.getItem(SAVE_KEY);
+      if (raw === null) {
+        raw = localStorage.getItem(LEGACY_SAVE_KEY);
+        legacy = raw !== null;
+      }
     } catch {
       raw = null;
     }
     if (raw) {
       const r = SimulationEngine.fromJSON(raw);
-      if (r.ok) return { engine: r.engine, message: '저장된 게임을 불러왔습니다.' };
+      if (r.ok) return { engine: r.engine, message: legacy ? '1주차(v1) 세이브를 v2로 변환해 불러왔습니다.' : '저장된 게임을 불러왔습니다.' };
       return { engine: SimulationEngine.create(randomSeed()), message: `세이브 손상으로 새 맵을 시작합니다: ${r.error}` };
     }
     return { engine: SimulationEngine.create(randomSeed()) };

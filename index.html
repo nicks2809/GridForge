@@ -15,7 +15,7 @@
       <canvas id="game" aria-label="GridForge 월드"></canvas>
 
       <header id="topbar">
-        <div class="brand">GridForge <span class="ver">W1</span></div>
+        <div class="brand">GridForge <span class="ver">W2</span></div>
         <div class="group">
           <button id="btn-pause" class="btn" title="일시정지 (Space)">⏸ 일시정지</button>
           <div id="speed-group" class="seg"></div>
@@ -34,6 +34,13 @@
       <aside id="stats" class="panel">
         <h3>허브 납품</h3>
         <table id="stats-table"></table>
+        <h3 class="sub">전력</h3>
+        <div id="power-panel">
+          <div class="power-bar" title="전체 전력 만족도(충족 수요 / 전체 수요)"><div id="power-fill"></div></div>
+          <div class="kv"><span class="k">만족도</span><span id="power-sat" class="v mono">-</span></div>
+          <div class="kv"><span class="k">발전 / 수요</span><span id="power-supply" class="v mono">0 / 0</span></div>
+          <div class="kv"><span class="k">전력망</span><span id="power-grids" class="v mono">0</span></div>
+        </div>
       </aside>
 
       <aside id="inspector" class="panel" hidden>
@@ -49,8 +56,8 @@
       <nav id="toolbar" aria-label="건설 도구"></nav>
 
       <div id="help">
-        좌클릭 배치/선택 · 드래그 연속 배치(벨트 코너 자동) · 우클릭 철거 · R 회전 · Q 스포이드 · Esc 취소 ·
-        Space 일시정지 · -/= 배속 · WASD/방향키 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
+        좌클릭 배치/선택 · 드래그 연속 배치(벨트 코너 자동) · 우클릭 철거 · 1~9/G/P 건물 · X 철거 · R 회전 · Q 스포이드 ·
+        Esc 취소 · Space 일시정지 · -/= 배속 · WASD/방향키 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
       </div>
       <div id="toast" role="status" aria-live="polite"></div>
     </div>

@@ -1,7 +1,7 @@
-import { BELT_SPEED, BUILDINGS, ITEMS, RESOURCE_BY_CODE } from '../sim/registry';
+import { BELT_SPEED, BUILDINGS, ITEMS, POLE_SUPPLY_RADIUS, RESOURCE_BY_CODE, isOutputKind, isPowerConsumer, isTransportKind } from '../sim/registry';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
-import type { InteractionState } from '../input/controller';
+import type { InteractionState, Tool } from '../input/controller';
 import type { Camera } from './camera';
 
 const COLORS = {
@@ -20,12 +20,30 @@ const COLORS = {
   beltEdge: '#4a515c',
   beltChevron: '#d6b13a',
   splitter: '#3b6a8f',
+  tunnel: '#5c4a24',
+  tunnelMouth: '#15171b',
+  tunnelLink: 'rgba(214,177,58,0.35)',
   miner: '#6b5b3e',
   minerTop: '#a8925f',
+  eMiner: '#6f6232',
+  eMinerTop: '#e3cf73',
   furnace: '#5b3a33',
   furnaceGlow: '#ff8a3a',
   assembler: '#34506b',
   assemblerGear: '#9fc1de',
+  eAssembler: '#2f5a6e',
+  eAssemblerGear: '#8fe0ff',
+  chest: '#6e5332',
+  chestBand: '#a7834f',
+  generator: '#5a2f26',
+  generatorGlow: '#ffb347',
+  pole: '#8a7556',
+  poleTop: '#d9c39a',
+  wire: 'rgba(230,205,150,0.55)',
+  supplyArea: 'rgba(120,200,255,0.08)',
+  supplyEdge: 'rgba(120,200,255,0.35)',
+  boltBad: '#ff5d5d',
+  boltLow: '#ffd34d',
   hub: '#1f5e57',
   hubEdge: '#4fd1c0',
   arrow: 'rgba(255,255,255,0.75)',
@@ -35,6 +53,11 @@ const COLORS = {
   remove: 'rgba(240,70,70,0.55)',
   idle: 'rgba(0,0,0,0.25)',
 } as const;
+
+/** 전신주 공급 영역 오버레이를 보여 줄 도구 */
+function showsSupplyArea(tool: Tool): boolean {
+  return tool === 'pole' || tool === 'generator' || tool === 'electric_miner' || tool === 'electric_assembler';
+}
 
 const RESOURCE_COLORS: readonly (readonly [string, string] | null)[] = [
   null,
@@ -66,6 +89,9 @@ export class Renderer {
   /** 라벨 폰트 문자열 캐시(프레임마다 문자열 생성 방지) */
   private labelFontPx = 0;
   private labelFont = '';
+  /** setLineDash 인자 재사용(프레임 할당 방지) */
+  private readonly dash: number[] = [0.15, 0.12];
+  private readonly noDash: number[] = [];
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -162,37 +188,86 @@ export class Renderer {
     ctx.lineWidth = 2 * px;
     ctx.strokeRect(0, 0, world.width, world.height);
 
+    // 전신주 공급 영역(전력 관련 도구 선택 또는 전신주 선택 시)
+    const list = world.buildingList;
+    const selected = ui.selectedId !== null ? (world.buildings.get(ui.selectedId) ?? null) : null;
+    const showArea = showsSupplyArea(ui.tool) || (selected !== null && selected.kind === 'pole');
+    if (showArea) {
+      const r = POLE_SUPPLY_RADIUS;
+      const size = r * 2 + 1;
+      ctx.fillStyle = COLORS.supplyArea;
+      ctx.strokeStyle = COLORS.supplyEdge;
+      ctx.lineWidth = px;
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (b.kind !== 'pole') continue;
+        ctx.fillRect(b.x - r, b.y - r, size, size);
+        ctx.strokeRect(b.x - r, b.y - r, size, size);
+      }
+      if (ui.tool === 'pole' && ui.hoverInside) {
+        ctx.strokeRect(ui.hoverX - r, ui.hoverY - r, size, size);
+      }
+    }
+
     // 건물
     const t = world.tick + alpha;
-    const list = world.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
       const spec = BUILDINGS[b.kind];
       if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
-      this.drawBuilding(b, t, px);
+      this.drawBuilding(engine, b, t, px);
     }
+
+    // 지하 벨트 연결 표시(입구 → 출구 점선)
+    ctx.strokeStyle = COLORS.tunnelLink;
+    ctx.lineWidth = Math.max(px * 1.5, 0.05);
+    ctx.setLineDash(this.dash);
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      if (b.kind !== 'tunnel_in') continue;
+      const exit = engine.tunnelPartnerOf(b);
+      if (!exit) continue;
+      ctx.moveTo(b.x + 0.5, b.y + 0.5);
+      ctx.lineTo(exit.x + 0.5, exit.y + 0.5);
+    }
+    ctx.stroke();
+    ctx.setLineDash(this.noDash);
 
     // 운송 중 아이템(보간)
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if (b.item === null || (b.kind !== 'belt' && b.kind !== 'splitter')) continue;
+      if (b.item === null || !isTransportKind(b.kind)) continue;
       if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
       const p = b.progress < 1 ? Math.min(1, b.progress + BELT_SPEED * alpha) : 1;
-      const off = p - 0.5;
+      // 지하 입구는 타일 중앙에서 사라지도록 절반까지만 이동
+      const off = b.kind === 'tunnel_in' ? (p - 1) * 0.5 : p - 0.5;
       const cx = b.x + 0.5 + (b.dir === 1 ? off : b.dir === 3 ? -off : 0);
       const cy = b.y + 0.5 + (b.dir === 2 ? off : b.dir === 0 ? -off : 0);
       this.drawItem(b.item, cx, cy, 0.2, px);
     }
 
-    // 선택 강조
-    if (ui.selectedId !== null) {
-      const sel = world.buildings.get(ui.selectedId);
-      if (sel) {
-        const sp = BUILDINGS[sel.kind];
-        ctx.strokeStyle = COLORS.select;
-        ctx.lineWidth = 2.5 * px;
-        ctx.strokeRect(sel.x + 0.04, sel.y + 0.04, sp.width - 0.08, sp.height - 0.08);
+    // 전선(전신주 상단 연결)
+    const wires = engine.power.wires;
+    if (wires.length > 0) {
+      ctx.strokeStyle = COLORS.wire;
+      ctx.lineWidth = Math.max(px * 1.2, 0.04);
+      ctx.beginPath();
+      for (let i = 0; i + 1 < wires.length; i += 2) {
+        const a = wires[i]!;
+        const c = wires[i + 1]!;
+        ctx.moveTo(a.x + 0.5, a.y + 0.3);
+        ctx.lineTo(c.x + 0.5, c.y + 0.3);
       }
+      ctx.stroke();
+    }
+
+    // 선택 강조
+    if (selected) {
+      const sp = BUILDINGS[selected.kind];
+      ctx.strokeStyle = COLORS.select;
+      ctx.lineWidth = 2.5 * px;
+      ctx.strokeRect(selected.x + 0.04, selected.y + 0.04, sp.width - 0.08, sp.height - 0.08);
     }
 
     // 배치 고스트 / 철거 표시
@@ -213,7 +288,7 @@ export class Renderer {
         ctx.globalAlpha = 1;
         ctx.fillStyle = ok ? COLORS.ghostOk : COLORS.ghostBad;
         ctx.fillRect(hx, hy, 1, 1);
-        this.drawArrow(hx, hy, ui.dir, px);
+        if (BUILDINGS[ui.tool].rotatable) this.drawArrow(hx, hy, ui.dir, px);
       } else {
         ctx.strokeStyle = 'rgba(255,255,255,0.35)';
         ctx.lineWidth = 1.5 * px;
@@ -238,15 +313,34 @@ export class Renderer {
     }
   }
 
-  private drawBuilding(b: BuildingEntity, t: number, px: number): void {
+  private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number): void {
     this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
-    if (b.kind === 'miner' || b.kind === 'furnace' || b.kind === 'assembler') {
+    if (isOutputKind(b.kind)) {
       this.drawArrow(b.x, b.y, b.dir, px);
-      if (!b.active) {
+      if (!b.active && b.kind !== 'chest') {
         this.ctx.fillStyle = COLORS.idle;
         this.ctx.fillRect(b.x + 0.08, b.y + 0.08, 0.84, 0.84);
       }
     }
+    if (isPowerConsumer(b.kind)) {
+      const s = engine.power.satisfactionOf(b);
+      if (s < 0.999) this.drawBolt(b.x, b.y, s <= 0 ? COLORS.boltBad : COLORS.boltLow);
+    }
+  }
+
+  /** 전력 부족 표시(우상단 번개) */
+  private drawBolt(x: number, y: number, color: string): void {
+    const ctx = this.ctx;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(x + 0.78, y + 0.06);
+    ctx.lineTo(x + 0.62, y + 0.3);
+    ctx.lineTo(x + 0.72, y + 0.3);
+    ctx.lineTo(x + 0.6, y + 0.5);
+    ctx.lineTo(x + 0.86, y + 0.24);
+    ctx.lineTo(x + 0.75, y + 0.24);
+    ctx.closePath();
+    ctx.fill();
   }
 
   /** 건물 형태(실제 건물 및 배치 고스트 공용) */
@@ -359,6 +453,115 @@ export class Renderer {
         ctx.restore();
         break;
       }
+      case 'tunnel_in':
+      case 'tunnel_out': {
+        ctx.fillStyle = COLORS.beltBase;
+        ctx.fillRect(x + 0.06, y + 0.06, 0.88, 0.88);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(dir * HALF_PI);
+        // 로컬 -y = 진행 방향. 입구는 앞쪽, 출구는 뒤쪽이 지하로 열린다.
+        ctx.fillStyle = COLORS.tunnel;
+        ctx.fillRect(-0.44, -0.44, 0.88, 0.88);
+        ctx.fillStyle = COLORS.tunnelMouth;
+        if (kind === 'tunnel_in') ctx.fillRect(-0.32, -0.44, 0.64, 0.42);
+        else ctx.fillRect(-0.32, 0.02, 0.64, 0.42);
+        ctx.strokeStyle = COLORS.beltChevron;
+        ctx.lineWidth = Math.max(px * 1.5, 0.06);
+        ctx.beginPath();
+        const cy = kind === 'tunnel_in' ? 0.24 : -0.2;
+        ctx.moveTo(-0.16, cy + 0.08);
+        ctx.lineTo(0, cy - 0.06);
+        ctx.lineTo(0.16, cy + 0.08);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'chest': {
+        ctx.fillStyle = COLORS.chest;
+        ctx.fillRect(x + 0.1, y + 0.14, 0.8, 0.72);
+        ctx.fillStyle = COLORS.chestBand;
+        ctx.fillRect(x + 0.1, y + 0.4, 0.8, 0.08);
+        ctx.fillRect(x + 0.45, y + 0.34, 0.1, 0.2);
+        break;
+      }
+      case 'generator': {
+        ctx.fillStyle = COLORS.generator;
+        ctx.fillRect(x + 0.08, y + 0.08, 0.84, 0.84);
+        ctx.fillStyle = '#2a1714';
+        ctx.beginPath();
+        ctx.arc(x + 0.5, y + 0.55, 0.24, 0, Math.PI * 2);
+        ctx.fill();
+        if (active) {
+          ctx.globalAlpha *= 0.7 + 0.3 * Math.sin(t * 0.5);
+          ctx.fillStyle = COLORS.generatorGlow;
+          ctx.beginPath();
+          ctx.arc(x + 0.5, y + 0.55, 0.16, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+        // 번개 마크
+        ctx.fillStyle = active ? COLORS.boltLow : '#7a6a50';
+        ctx.beginPath();
+        ctx.moveTo(x + 0.56, y + 0.12);
+        ctx.lineTo(x + 0.4, y + 0.32);
+        ctx.lineTo(x + 0.5, y + 0.32);
+        ctx.lineTo(x + 0.44, y + 0.46);
+        ctx.lineTo(x + 0.62, y + 0.26);
+        ctx.lineTo(x + 0.52, y + 0.26);
+        ctx.closePath();
+        ctx.fill();
+        break;
+      }
+      case 'pole': {
+        ctx.fillStyle = COLORS.pole;
+        ctx.fillRect(x + 0.44, y + 0.28, 0.12, 0.62);
+        ctx.fillStyle = COLORS.poleTop;
+        ctx.fillRect(x + 0.24, y + 0.24, 0.52, 0.1);
+        ctx.beginPath();
+        ctx.arc(x + 0.5, y + 0.3, 0.07, 0, Math.PI * 2);
+        ctx.fill();
+        break;
+      }
+      case 'electric_miner': {
+        ctx.fillStyle = COLORS.eMiner;
+        ctx.fillRect(x + 0.08, y + 0.08, 0.84, 0.84);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(active ? t * 0.7 : 0);
+        ctx.strokeStyle = COLORS.eMinerTop;
+        ctx.lineWidth = 0.08;
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.24, 0, Math.PI * 2);
+        ctx.moveTo(-0.24, 0);
+        ctx.lineTo(0.24, 0);
+        ctx.moveTo(0, -0.24);
+        ctx.lineTo(0, 0.24);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'electric_assembler': {
+        ctx.fillStyle = COLORS.eAssembler;
+        ctx.fillRect(x + 0.08, y + 0.08, 0.84, 0.84);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(active ? t * 0.18 : 0);
+        ctx.fillStyle = COLORS.eAssemblerGear;
+        for (let k = 0; k < 8; k++) {
+          ctx.rotate(Math.PI / 4);
+          ctx.fillRect(-0.04, -0.3, 0.08, 0.12);
+        }
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = COLORS.eAssembler;
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.08, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
       case 'hub': {
         ctx.fillStyle = COLORS.hub;
         ctx.fillRect(x + 0.06, y + 0.06, 1.88, 1.88);
@@ -404,8 +607,10 @@ export class Renderer {
     ctx.strokeStyle = 'rgba(0,0,0,0.6)';
     ctx.lineWidth = Math.max(px, 0.03);
     ctx.beginPath();
-    if (spec.shape === 'plate') {
+    if (spec.shape === 'plate' || spec.shape === 'circuit') {
       ctx.rect(cx - r, cy - r * 0.75, r * 2, r * 1.5);
+    } else if (spec.shape === 'cable') {
+      ctx.rect(cx - r, cy - r * 0.3, r * 2, r * 0.6);
     } else {
       ctx.arc(cx, cy, r, 0, Math.PI * 2);
     }
@@ -416,6 +621,10 @@ export class Renderer {
       ctx.beginPath();
       ctx.arc(cx, cy, r * 0.4, 0, Math.PI * 2);
       ctx.fill();
+    } else if (spec.shape === 'circuit') {
+      ctx.fillStyle = '#d9c35a';
+      ctx.fillRect(cx - r * 0.6, cy - r * 0.3, r * 0.35, r * 0.6);
+      ctx.fillRect(cx + r * 0.25, cy - r * 0.3, r * 0.35, r * 0.6);
     } else if (item === 'coal') {
       ctx.fillStyle = '#6b7080';
       ctx.beginPath();
