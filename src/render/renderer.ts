@@ -1,4 +1,16 @@
-import { BELT_SPEED, BUILDINGS, ITEMS, POLE_SUPPLY_RADIUS, RESOURCE_BY_CODE, isOutputKind, isPowerConsumer, isTransportKind } from '../sim/registry';
+import {
+  BELT_SPEED,
+  BUILDINGS,
+  ITEMS,
+  POLE_SUPPLY_RADIUS,
+  RESOURCE_BY_CODE,
+  isMachineKind,
+  isMinerKind,
+  isOutputKind,
+  isPowerConsumer,
+  isTransportKind,
+} from '../sim/registry';
+import { MachineStatus } from '../sim/production';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
 import type { InteractionState, Tool } from '../input/controller';
@@ -52,6 +64,12 @@ const COLORS = {
   ghostBad: 'rgba(240,70,70,0.4)',
   remove: 'rgba(240,70,70,0.55)',
   idle: 'rgba(0,0,0,0.25)',
+  blueprint: '#6ec6ff',
+  selectFill: 'rgba(110,198,255,0.12)',
+  badgeBlocked: '#ff5d5d',
+  badgeStarved: '#ffd34d',
+  badgeEnergy: '#c77dff',
+  badgeOther: '#9aa4b2',
 } as const;
 
 /** 전신주 공급 영역 오버레이를 보여 줄 도구 */
@@ -215,7 +233,7 @@ export class Renderer {
       const b = list[i]!;
       const spec = BUILDINGS[b.kind];
       if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
-      this.drawBuilding(engine, b, t, px);
+      this.drawBuilding(engine, b, t, px, ui.showBottlenecks);
     }
 
     // 지하 벨트 연결 표시(입구 → 출구 점선)
@@ -270,8 +288,44 @@ export class Renderer {
       ctx.strokeRect(selected.x + 0.04, selected.y + 0.04, sp.width - 0.08, sp.height - 0.08);
     }
 
-    // 배치 고스트 / 철거 표시
-    if (ui.hoverInside) {
+    // 청사진 영역 선택 사각형
+    if (ui.selecting) {
+      const ax = Math.max(0, Math.min(ui.selX, ui.hoverX));
+      const ay = Math.max(0, Math.min(ui.selY, ui.hoverY));
+      const bx = Math.min(world.width - 1, Math.max(ui.selX, ui.hoverX));
+      const by = Math.min(world.height - 1, Math.max(ui.selY, ui.hoverY));
+      ctx.fillStyle = COLORS.selectFill;
+      ctx.fillRect(ax, ay, bx - ax + 1, by - ay + 1);
+      ctx.strokeStyle = COLORS.blueprint;
+      ctx.lineWidth = 2 * px;
+      ctx.setLineDash(this.dash);
+      ctx.strokeRect(ax, ay, bx - ax + 1, by - ay + 1);
+      ctx.setLineDash(this.noDash);
+    }
+
+    // 청사진 붙여넣기 고스트 / 배치 고스트 / 철거 표시
+    const paste = ui.paste;
+    if (paste !== null && ui.hoverInside) {
+      const ox = ui.hoverX;
+      const oy = ui.hoverY;
+      const entries = paste.entries;
+      for (let i = 0; i < entries.length; i++) {
+        const en = entries[i]!;
+        const ex = ox + en.dx;
+        const ey = oy + en.dy;
+        ctx.globalAlpha = 0.55;
+        this.drawShape(en.kind, ex, ey, en.dir, t, false, px);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = ui.pasteValid[i] === 1 ? COLORS.ghostOk : COLORS.ghostBad;
+        ctx.fillRect(ex, ey, 1, 1);
+        if (BUILDINGS[en.kind].rotatable) this.drawArrow(ex, ey, en.dir, px);
+      }
+      ctx.strokeStyle = ui.pasteOk ? COLORS.blueprint : COLORS.boltBad;
+      ctx.lineWidth = 2 * px;
+      ctx.setLineDash(this.dash);
+      ctx.strokeRect(ox, oy, paste.width, paste.height);
+      ctx.setLineDash(this.noDash);
+    } else if (ui.hoverInside) {
       const hx = ui.hoverX;
       const hy = ui.hoverY;
       if (ui.tool === 'remove') {
@@ -281,6 +335,10 @@ export class Renderer {
           ctx.fillRect(target.x, target.y, BUILDINGS[target.kind].width, BUILDINGS[target.kind].height);
         }
         this.drawCross(hx, hy, px);
+      } else if (ui.tool === 'blueprint') {
+        ctx.strokeStyle = COLORS.blueprint;
+        ctx.lineWidth = 2 * px;
+        ctx.strokeRect(hx + 0.04, hy + 0.04, 0.92, 0.92);
       } else if (ui.tool !== null) {
         const ok = engine.canPlace(ui.tool, hx, hy).ok;
         ctx.globalAlpha = 0.6;
@@ -313,7 +371,7 @@ export class Renderer {
     }
   }
 
-  private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number): void {
+  private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number, bottlenecks: boolean): void {
     this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
     if (isOutputKind(b.kind)) {
       this.drawArrow(b.x, b.y, b.dir, px);
@@ -326,6 +384,33 @@ export class Renderer {
       const s = engine.power.satisfactionOf(b);
       if (s < 0.999) this.drawBolt(b.x, b.y, s <= 0 ? COLORS.boltBad : COLORS.boltLow);
     }
+    if (bottlenecks && (isMinerKind(b.kind) || isMachineKind(b.kind))) {
+      const code = engine.bottleneckOf(b);
+      if (code !== MachineStatus.WORKING) this.drawBadge(b.x, b.y, code, px);
+    }
+  }
+
+  /** 병목 배지(좌상단 원): 출력 막힘 빨강 · 입력 부족 노랑 · 전력/연료 없음 보라 · 기타 회색 */
+  private drawBadge(x: number, y: number, code: number, px: number): void {
+    const ctx = this.ctx;
+    ctx.fillStyle =
+      code === MachineStatus.OUTPUT_BLOCKED
+        ? COLORS.badgeBlocked
+        : code === MachineStatus.INPUT_STARVED
+          ? COLORS.badgeStarved
+          : code === MachineStatus.NO_POWER || code === MachineStatus.NO_FUEL
+            ? COLORS.badgeEnergy
+            : COLORS.badgeOther;
+    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+    ctx.lineWidth = Math.max(px * 1.2, 0.04);
+    ctx.beginPath();
+    ctx.arc(x + 0.22, y + 0.22, 0.15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // 중앙 마크: 출력 막힘 = 가로줄(정지), 입력 부족 = 점
+    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+    if (code === MachineStatus.OUTPUT_BLOCKED) ctx.fillRect(x + 0.14, y + 0.2, 0.16, 0.04);
+    else ctx.fillRect(x + 0.2, y + 0.2, 0.04, 0.04);
   }
 
   /** 전력 부족 표시(우상단 번개) */

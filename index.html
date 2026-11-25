@@ -15,7 +15,7 @@
       <canvas id="game" aria-label="GridForge 월드"></canvas>
 
       <header id="topbar">
-        <div class="brand">GridForge <span class="ver">W2</span></div>
+        <div class="brand">GridForge <span class="ver">W3</span> <span id="mode-badge" class="mode-badge"></span></div>
         <div class="group">
           <button id="btn-pause" class="btn" title="일시정지 (Space)">⏸ 일시정지</button>
           <div id="speed-group" class="seg"></div>
@@ -29,11 +29,32 @@
           <button id="btn-save" class="btn" title="브라우저 저장소에 저장(10초마다 자동 저장)">저장</button>
           <button id="btn-reset" class="btn danger" title="같은 시드로 처음부터 다시 시작">초기화</button>
         </div>
+        <div class="group">
+          <button id="btn-undo" class="btn" title="실행 취소 (Ctrl+Z)">↶ 취소</button>
+          <button id="btn-redo" class="btn" title="다시 실행 (Ctrl+Y)">↷ 다시</button>
+        </div>
+        <div class="group">
+          <button id="btn-bp-export" class="btn" title="복사한 청사진을 JSON 문자열로 클립보드에 복사">청사진 내보내기</button>
+          <button id="btn-bp-import" class="btn" title="JSON 문자열로 청사진 가져오기">가져오기</button>
+        </div>
+        <div class="group">
+          <button id="btn-sandbox" class="btn" title="샌드박스: 건설 비용·연구 해금 무시">샌드박스</button>
+        </div>
       </header>
 
       <aside id="stats" class="panel">
         <h3>허브 납품</h3>
         <table id="stats-table"></table>
+        <h3 class="sub">처리량 · 최근 10분</h3>
+        <canvas id="throughput" aria-label="최근 10분 허브 납품 처리량 그래프"></canvas>
+        <div id="graph-legend" class="legend"></div>
+        <h3 class="sub">
+          병목 <label class="toggle"><input id="chk-bottleneck" type="checkbox" /> 표시 (H)</label>
+        </h3>
+        <div id="bottleneck-summary" class="muted small"></div>
+        <div class="badge-legend small">
+          <span><i class="b blocked"></i>출력 막힘</span><span><i class="b starved"></i>입력 부족</span><span><i class="b energy"></i>전력/연료</span>
+        </div>
         <h3 class="sub">전력</h3>
         <div id="power-panel">
           <div class="power-bar" title="전체 전력 만족도(충족 수요 / 전체 수요)"><div id="power-fill"></div></div>
@@ -53,11 +74,19 @@
         </div>
       </aside>
 
+      <aside id="research" class="panel">
+        <details open>
+          <summary><h3>연구</h3></summary>
+          <div id="research-note" class="muted small"></div>
+          <div id="research-list"></div>
+        </details>
+      </aside>
+
       <nav id="toolbar" aria-label="건설 도구"></nav>
 
       <div id="help">
-        좌클릭 배치/선택 · 드래그 연속 배치(벨트 코너 자동) · 우클릭 철거 · 1~9/G/P 건물 · X 철거 · R 회전 · Q 스포이드 ·
-        Esc 취소 · Space 일시정지 · -/= 배속 · WASD/방향키 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
+        좌클릭 배치/선택 · 드래그 연속 배치 · 우클릭 철거 · 1~9/G/P 건물 · X 철거 · B 청사진 · R 회전 · Q 스포이드 · Ctrl+Z/Y 취소/다시 ·
+        H 병목 · Esc 취소 · Space 일시정지 · -/= 배속 · WASD 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
       </div>
       <div id="toast" role="status" aria-live="polite"></div>
     </div>

@@ -1,10 +1,13 @@
 import { BUILDINGS } from '../sim/registry';
 import { rotateCW } from '../sim/types';
+import { captureBlueprint, planPaste, rotateBlueprint } from '../sim/blueprint';
+import type { Blueprint } from '../sim/blueprint';
+import type { CommandHistory } from '../sim/history';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingKind, Direction } from '../sim/types';
 import type { Camera } from '../render/camera';
 
-export type Tool = BuildingKind | 'remove' | null;
+export type Tool = BuildingKind | 'remove' | 'blueprint' | null;
 /** 툴바에 노출되는 도구 식별자('tunnel'은 입구/출구 자동 교대 도구) */
 export type ToolId =
   | 'belt'
@@ -18,6 +21,7 @@ export type ToolId =
   | 'electric_assembler'
   | 'generator'
   | 'pole'
+  | 'blueprint'
   | 'remove';
 
 /** 툴바 순서 */
@@ -33,6 +37,7 @@ export const TOOL_ORDER: readonly ToolId[] = [
   'electric_assembler',
   'generator',
   'pole',
+  'blueprint',
   'remove',
 ];
 
@@ -49,6 +54,7 @@ export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
   electric_assembler: 'Digit9',
   generator: 'KeyG',
   pole: 'KeyP',
+  blueprint: 'KeyB',
   remove: 'KeyX',
 };
 
@@ -63,6 +69,12 @@ export function toolFromId(id: ToolId): Tool {
   return id === 'tunnel' ? 'tunnel_in' : id;
 }
 
+/** 도구 식별자가 배치하는 건물(잠금/비용 표시용, 비건물 도구는 null) */
+export function toolBuildingKind(id: ToolId): BuildingKind | null {
+  if (id === 'remove' || id === 'blueprint') return null;
+  return id === 'tunnel' ? 'tunnel_in' : id;
+}
+
 /** 현재 도구가 해당 툴바 버튼에 해당하는지 */
 export function toolMatches(tool: Tool, id: ToolId): boolean {
   if (id === 'tunnel') return tool === 'tunnel_in' || tool === 'tunnel_out';
@@ -71,6 +83,11 @@ export function toolMatches(tool: Tool, id: ToolId): boolean {
 
 function isTunnelTool(tool: Tool): boolean {
   return tool === 'tunnel_in' || tool === 'tunnel_out';
+}
+
+/** 건물 배치 도구 여부 */
+export function isBuildTool(tool: Tool): tool is BuildingKind {
+  return tool !== null && tool !== 'remove' && tool !== 'blueprint';
 }
 
 export interface InteractionState {
@@ -82,6 +99,38 @@ export interface InteractionState {
   selectedId: number | null;
   paused: boolean;
   speed: number;
+  /** 청사진 영역 선택 중(시작 타일) */
+  selecting: boolean;
+  selX: number;
+  selY: number;
+  /** 붙여넣기 대기 중인 청사진(null = 붙여넣기 모드 아님) */
+  paste: Blueprint | null;
+  /** 붙여넣기 고스트: 엔트리별 배치 가능(1)/불가(0) — 비용 제외 */
+  pasteValid: Uint8Array;
+  /** 붙여넣기 전체 가능 여부(비용 포함) */
+  pasteOk: boolean;
+  /** 병목 오버레이 표시 */
+  showBottlenecks: boolean;
+}
+
+export function createInteractionState(): InteractionState {
+  return {
+    tool: null,
+    dir: 1,
+    hoverX: 0,
+    hoverY: 0,
+    hoverInside: false,
+    selectedId: null,
+    paused: false,
+    speed: 1,
+    selecting: false,
+    selX: 0,
+    selY: 0,
+    paste: null,
+    pasteValid: new Uint8Array(0),
+    pasteOk: false,
+    showBottlenecks: true,
+  };
 }
 
 export interface ControllerCallbacks {
@@ -91,7 +140,7 @@ export interface ControllerCallbacks {
   onSpeedStep(delta: number): void;
 }
 
-type DragMode = 'none' | 'place' | 'remove' | 'pan';
+type DragMode = 'none' | 'place' | 'remove' | 'pan' | 'select';
 
 const KEY_PAN_PX_PER_SEC = 700;
 
@@ -103,7 +152,7 @@ function dirFromDelta(dx: number, dy: number): Direction {
 }
 
 /**
- * 마우스/키보드 입력을 시뮬레이션 커맨드와 카메라 조작으로 변환한다.
+ * 마우스/키보드 입력을 시뮬레이션 커맨드(CommandHistory 경유)와 카메라 조작으로 변환한다.
  * 등록한 모든 리스너는 dispose()에서 해제한다.
  */
 export class InputController {
@@ -121,6 +170,7 @@ export class InputController {
     private readonly camera: Camera,
     private readonly state: InteractionState,
     private readonly getEngine: () => SimulationEngine,
+    private readonly getHistory: () => CommandHistory,
     private readonly cb: ControllerCallbacks,
   ) {
     this.listen(canvas, 'pointerdown', (e) => this.onPointerDown(e as PointerEvent));
@@ -173,9 +223,41 @@ export class InputController {
     const p = this.localPos(e);
     this.camera.screenToTile(p.x, p.y, p);
     const engine = this.getEngine();
+    const moved = p.x !== this.state.hoverX || p.y !== this.state.hoverY;
     this.state.hoverX = p.x;
     this.state.hoverY = p.y;
     this.state.hoverInside = engine.isInBounds(p.x, p.y);
+    if (moved && this.state.paste) this.refreshPaste();
+  }
+
+  /** 붙여넣기 고스트 유효성 재계산(호버 이동·월드 변경·재고 변동 시 호출) */
+  refreshPaste(): void {
+    const bp = this.state.paste;
+    if (!bp) return;
+    const engine = this.getEngine();
+    if (this.state.pasteValid.length !== bp.entries.length) this.state.pasteValid = new Uint8Array(bp.entries.length);
+    const ox = this.state.hoverX;
+    const oy = this.state.hoverY;
+    for (let i = 0; i < bp.entries.length; i++) {
+      const en = bp.entries[i]!;
+      const ok =
+        engine.canPlace(en.kind, ox + en.dx, oy + en.dy, { ignoreCost: true }).ok &&
+        (en.recipe === null || engine.isRecipeUnlocked(en.recipe));
+      this.state.pasteValid[i] = ok ? 1 : 0;
+    }
+    this.state.pasteOk = planPaste(engine, bp, ox, oy).ok;
+  }
+
+  /** 붙여넣기 모드 진입(도구 해제) */
+  setPaste(bp: Blueprint | null): void {
+    this.state.paste = bp;
+    this.state.pasteValid = new Uint8Array(bp ? bp.entries.length : 0);
+    if (bp) {
+      this.state.tool = null;
+      this.state.selectedId = null;
+      this.refreshPaste();
+    }
+    this.cb.onChange();
   }
 
   private onPointerDown(e: PointerEvent): void {
@@ -189,11 +271,20 @@ export class InputController {
       e.preventDefault();
       return;
     }
+    if (this.state.paste) {
+      if (e.button === 2) {
+        this.setPaste(null);
+        return;
+      }
+      if (e.button === 0 && this.state.hoverInside) this.pasteAt(x, y);
+      return;
+    }
     if (!this.state.hoverInside) return;
     this.lastTileX = x;
     this.lastTileY = y;
     if (e.button === 2) {
       this.dragMode = 'remove';
+      this.getHistory().beginBatch('철거');
       this.removeAt(x, y);
       return;
     }
@@ -207,17 +298,41 @@ export class InputController {
     }
     if (tool === 'remove') {
       this.dragMode = 'remove';
+      this.getHistory().beginBatch('철거');
       this.removeAt(x, y);
       return;
     }
+    if (tool === 'blueprint') {
+      this.dragMode = 'select';
+      this.state.selecting = true;
+      this.state.selX = x;
+      this.state.selY = y;
+      this.cb.onChange();
+      return;
+    }
     this.dragMode = 'place';
-    const r = this.getEngine().place(tool, x, y, this.state.dir);
+    const history = this.getHistory();
+    history.beginBatch('배치');
+    const r = history.place(tool, x, y, this.state.dir);
     if (!r.ok) this.cb.onToast(r.reason);
     else if (isTunnelTool(tool)) {
       // 지하 벨트: 입구 배치 후 출구, 출구 배치 후 다시 입구(드래그 연속 배치 없음)
       this.state.tool = tool === 'tunnel_in' ? 'tunnel_out' : 'tunnel_in';
     }
-    if (isTunnelTool(tool)) this.dragMode = 'none';
+    if (isTunnelTool(tool)) {
+      this.dragMode = 'none';
+      history.endBatch();
+    }
+    this.cb.onChange();
+  }
+
+  private pasteAt(x: number, y: number): void {
+    const bp = this.state.paste;
+    if (!bp) return;
+    const r = this.getHistory().pasteBlueprint(bp, x, y);
+    if (r.ok) this.cb.onToast(`청사진 배치: 건물 ${r.placed}개`);
+    else this.cb.onToast(r.reason);
+    this.refreshPaste();
     this.cb.onChange();
   }
 
@@ -230,6 +345,7 @@ export class InputController {
     this.updateHover(e);
     if (this.dragMode !== 'place' && this.dragMode !== 'remove') return;
     const engine = this.getEngine();
+    const history = this.getHistory();
     const tx = Math.max(0, Math.min(engine.world.width - 1, this.state.hoverX));
     const ty = Math.max(0, Math.min(engine.world.height - 1, this.state.hoverY));
     // 빠른 이동으로 건너뛴 타일을 축 단위로 보간
@@ -243,15 +359,15 @@ export class InputController {
       const ny = this.lastTileY + sy;
       if (this.dragMode === 'remove') {
         this.removeAt(nx, ny);
-      } else if (this.state.tool !== null && this.state.tool !== 'remove') {
+      } else if (isBuildTool(this.state.tool)) {
         if (this.state.tool === 'belt') {
           const dir = dirFromDelta(sx, sy);
           this.state.dir = dir;
           // 직전 타일 벨트를 이동 방향으로 회전(코너 자동 형성)
           const prev = engine.getBuildingAt(this.lastTileX, this.lastTileY);
-          if (prev && prev.kind === 'belt') engine.place('belt', prev.x, prev.y, dir);
+          if (prev && prev.kind === 'belt') history.place('belt', prev.x, prev.y, dir);
         }
-        engine.place(this.state.tool, nx, ny, this.state.dir);
+        history.place(this.state.tool, nx, ny, this.state.dir);
       }
       this.lastTileX = nx;
       this.lastTileY = ny;
@@ -261,7 +377,21 @@ export class InputController {
 
   private onPointerUp(e: PointerEvent): void {
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
+    if (this.dragMode === 'select') this.finishSelection();
+    if (this.dragMode === 'place' || this.dragMode === 'remove') this.getHistory().endBatch();
     this.dragMode = 'none';
+    this.cb.onChange();
+  }
+
+  private finishSelection(): void {
+    this.state.selecting = false;
+    const bp = captureBlueprint(this.getEngine().world, this.state.selX, this.state.selY, this.state.hoverX, this.state.hoverY);
+    if (!bp) {
+      this.cb.onToast('선택 영역에 복사할 건물이 없습니다.');
+      return;
+    }
+    this.setPaste(bp);
+    this.cb.onToast(`청사진 복사: 건물 ${bp.entries.length}개 (클릭 붙여넣기 · R 회전 · Esc/우클릭 취소)`);
   }
 
   private onWheel(e: WheelEvent): void {
@@ -278,7 +408,30 @@ export class InputController {
       if (this.dragMode !== 'remove' || (x === this.lastTileX && y === this.lastTileY)) this.cb.onToast('허브는 철거할 수 없습니다.');
       return;
     }
-    if (engine.remove(x, y) && this.state.selectedId === b.id) this.state.selectedId = null;
+    if (this.getHistory().remove(x, y) && this.state.selectedId === b.id) this.state.selectedId = null;
+    this.cb.onChange();
+  }
+
+  undo(): void {
+    const r = this.getHistory().undo();
+    if (!r.label) this.cb.onToast('되돌릴 작업이 없습니다.');
+    else if (r.ok) this.cb.onToast(`실행 취소: ${r.label}`);
+    else this.cb.onToast(`실행 취소: ${r.label} (${r.failed}건 적용 불가 — 대상이 바뀌었거나 재고 부족)`);
+    this.afterHistory();
+  }
+
+  redo(): void {
+    const r = this.getHistory().redo();
+    if (!r.label) this.cb.onToast('다시 실행할 작업이 없습니다.');
+    else if (r.ok) this.cb.onToast(`다시 실행: ${r.label}`);
+    else this.cb.onToast(`다시 실행: ${r.label} (${r.failed}건 적용 불가)`);
+    this.afterHistory();
+  }
+
+  private afterHistory(): void {
+    const engine = this.getEngine();
+    if (this.state.selectedId !== null && !engine.getBuilding(this.state.selectedId)) this.state.selectedId = null;
+    this.refreshPaste();
     this.cb.onChange();
   }
 
@@ -286,23 +439,37 @@ export class InputController {
     const target = e.target as HTMLElement | null;
     if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return;
     const code = e.code;
+    if (e.ctrlKey || e.metaKey) {
+      if (code === 'KeyZ') {
+        e.preventDefault();
+        if (e.shiftKey) this.redo();
+        else this.undo();
+      } else if (code === 'KeyY') {
+        e.preventDefault();
+        this.redo();
+      }
+      return;
+    }
     if (code.startsWith('Arrow') || code === 'Space') e.preventDefault();
     this.keys.add(code);
     for (const id of TOOL_ORDER) {
       if (TOOL_KEYS[id] !== code) continue;
-      this.setTool(toolMatches(this.state.tool, id) ? null : toolFromId(id));
+      this.selectTool(id);
       return;
     }
     switch (code) {
       case 'KeyR': {
-        if (this.state.tool !== null && this.state.tool !== 'remove') {
+        if (this.state.paste) {
+          this.state.paste = rotateBlueprint(this.state.paste);
+          this.refreshPaste();
+        } else if (isBuildTool(this.state.tool)) {
           this.state.dir = rotateCW(this.state.dir);
         } else {
           const engine = this.getEngine();
           const hovered = this.state.hoverInside ? engine.getBuildingAt(this.state.hoverX, this.state.hoverY) : null;
           const sel = this.state.selectedId !== null ? engine.getBuilding(this.state.selectedId) : null;
           const b = hovered ?? sel;
-          if (b) engine.rotate(b.x, b.y);
+          if (b) this.getHistory().rotate(b.x, b.y);
         }
         this.cb.onChange();
         break;
@@ -310,19 +477,32 @@ export class InputController {
       case 'KeyQ': {
         const engine = this.getEngine();
         const b = this.state.hoverInside ? engine.getBuildingAt(this.state.hoverX, this.state.hoverY) : null;
+        this.state.paste = null;
         if (b && BUILDINGS[b.kind].placeable) {
-          this.state.tool = b.kind;
-          this.state.dir = b.dir;
+          if (engine.isUnlocked(b.kind)) {
+            this.state.tool = b.kind;
+            this.state.dir = b.dir;
+          } else {
+            // 잠금 검사가 좌표 검사보다 먼저 수행되므로 사유는 '연구 필요: …'
+            const r = engine.canPlace(b.kind, -1, -1);
+            this.cb.onToast(`${BUILDINGS[b.kind].name}: ${r.ok ? '잠김' : r.reason}`);
+          }
         } else {
           this.state.tool = null;
         }
         this.cb.onChange();
         break;
       }
+      case 'KeyH':
+        this.state.showBottlenecks = !this.state.showBottlenecks;
+        this.cb.onToast(this.state.showBottlenecks ? '병목 표시 켬' : '병목 표시 끔');
+        this.cb.onChange();
+        break;
       case 'Escape':
         this.state.tool = null;
         this.state.selectedId = null;
-        this.cb.onChange();
+        this.state.selecting = false;
+        this.setPaste(null);
         break;
       case 'Space':
         this.cb.onTogglePause();
@@ -338,9 +518,29 @@ export class InputController {
     }
   }
 
+  /** 툴바/단축키 도구 선택(같은 도구 재선택 시 해제, 잠긴 건물은 거부) */
+  selectTool(id: ToolId): void {
+    if (toolMatches(this.state.tool, id)) {
+      this.setTool(null);
+      return;
+    }
+    const kind = toolBuildingKind(id);
+    const engine = this.getEngine();
+    if (kind !== null && !engine.isUnlocked(kind)) {
+      const r = engine.canPlace(kind, -1, -1);
+      this.cb.onToast(`${BUILDINGS[kind].name}: ${r.ok ? '잠김' : r.reason}`);
+      return;
+    }
+    this.setTool(toolFromId(id));
+  }
+
   setTool(tool: Tool): void {
     this.state.tool = tool;
-    if (tool !== null) this.state.selectedId = null;
+    this.state.selecting = false;
+    if (tool !== null) {
+      this.state.selectedId = null;
+      this.state.paste = null;
+    }
     this.cb.onChange();
   }
 }
