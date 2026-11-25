@@ -1,4 +1,4 @@
-import type { BuildingKind, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResourceType } from './types';
+import type { BuildingKind, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResearchId, ResourceType } from './types';
 
 /** 고정 시뮬레이션 틱 속도 */
 export const TPS = 20;
@@ -21,6 +21,13 @@ export const FUEL_TICKS_PER_COAL = 128;
 /** 처리량 링 버퍼: 1칸 = 1초 */
 export const STATS_BUCKET_TICKS = TPS;
 export const STATS_BUCKET_COUNT = 60;
+/** 처리량 이력(그래프): 1칸 = 10초, 60칸 = 최근 10분 */
+export const STATS_HISTORY_TICKS = TPS * 10;
+export const STATS_HISTORY_COUNT = 60;
+/** 병목 표시 기준: 연속 비가동 1초 이상 */
+export const BOTTLENECK_IDLE_TICKS = TPS;
+/** idleTicks 상한(무한 증가 방지) */
+export const IDLE_TICKS_CAP = 1_000_000;
 
 /** 저장 상자 총 보관 상한(아이템 종류 합계) */
 export const CHEST_CAPACITY = 48;
@@ -375,3 +382,99 @@ export const BUILDABLE_KINDS: readonly BuildingKind[] = [
   'generator',
   'pole',
 ];
+
+/** 건설 비용(진행 모드에서 허브 재고 차감, 철거 시 100% 환불) */
+export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
+  belt: { iron_plate: 1 },
+  splitter: { iron_plate: 5, gear: 2 },
+  tunnel_in: { iron_plate: 5, gear: 2 },
+  tunnel_out: { iron_plate: 5, gear: 2 },
+  chest: { iron_plate: 4 },
+  miner: { iron_plate: 8 },
+  furnace: { iron_plate: 6 },
+  assembler: { iron_plate: 9, gear: 3 },
+  electric_miner: { iron_plate: 10, gear: 4, circuit: 3 },
+  electric_assembler: { iron_plate: 8, gear: 4, circuit: 4 },
+  generator: { iron_plate: 12, gear: 6 },
+  pole: { iron_plate: 2, copper_cable: 2 },
+  hub: {},
+};
+
+/** 신규 맵 허브 시작 재고(채굴·제련 라인 2~3개 분량) */
+export const START_INVENTORY: Readonly<ItemStacks> = { iron_plate: 150, gear: 12 };
+
+/** 연구 없이 사용 가능한 건물 */
+export const INITIAL_BUILDINGS: readonly BuildingKind[] = ['belt', 'chest', 'miner', 'furnace', 'assembler'];
+/** 연구 없이 사용 가능한 레시피 */
+export const INITIAL_RECIPES: readonly RecipeId[] = ['smelt_iron', 'smelt_copper', 'gear'];
+
+export interface ResearchSpec {
+  id: ResearchId;
+  name: string;
+  description: string;
+  /** 허브 재고에서 투입할 아이템 총량 */
+  cost: ItemStacks;
+  /** 선행 연구 */
+  requires: readonly ResearchId[];
+  unlocksBuildings: readonly BuildingKind[];
+  unlocksRecipes: readonly RecipeId[];
+}
+
+export const RESEARCH_IDS: readonly ResearchId[] = ['logistics', 'electronics', 'electricity', 'automation'];
+
+export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
+  logistics: {
+    id: 'logistics',
+    name: '물류',
+    description: '분배기와 지하 벨트를 해금합니다.',
+    cost: { iron_plate: 30, gear: 15 },
+    requires: [],
+    unlocksBuildings: ['splitter', 'tunnel_in', 'tunnel_out'],
+    unlocksRecipes: [],
+  },
+  electronics: {
+    id: 'electronics',
+    name: '전자공학',
+    description: '구리선·회로 조립 레시피를 해금합니다.',
+    cost: { copper_plate: 30, iron_plate: 20 },
+    requires: [],
+    unlocksBuildings: [],
+    unlocksRecipes: ['copper_cable', 'circuit'],
+  },
+  electricity: {
+    id: 'electricity',
+    name: '전력',
+    description: '석탄 발전기와 전신주를 해금합니다.',
+    cost: { copper_cable: 40, gear: 15, iron_plate: 20 },
+    requires: ['electronics'],
+    unlocksBuildings: ['generator', 'pole'],
+    unlocksRecipes: [],
+  },
+  automation: {
+    id: 'automation',
+    name: '전기 자동화',
+    description: '전기 채굴기와 전기 조립기를 해금합니다.',
+    cost: { circuit: 20, gear: 20 },
+    requires: ['electricity'],
+    unlocksBuildings: ['electric_miner', 'electric_assembler'],
+    unlocksRecipes: [],
+  },
+};
+
+export function isResearchId(v: unknown): v is ResearchId {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(RESEARCH, v);
+}
+
+/** 건물 → 해금 연구(초기 해금 건물은 없음) */
+export const BUILDING_UNLOCKED_BY: Readonly<Partial<Record<BuildingKind, ResearchId>>> = (() => {
+  const map: Partial<Record<BuildingKind, ResearchId>> = {};
+  for (const id of RESEARCH_IDS) for (const k of RESEARCH[id].unlocksBuildings) map[k] = id;
+  return map;
+})();
+
+/** 레시피 → 해금 연구(초기 해금 레시피는 없음) */
+export const RECIPE_UNLOCKED_BY: Readonly<Partial<Record<RecipeId, ResearchId>>> = (() => {
+  const map: Partial<Record<RecipeId, ResearchId>> = {};
+  for (const id of RESEARCH_IDS) for (const r of RESEARCH[id].unlocksRecipes) map[r] = id;
+  return map;
+})();

@@ -84,6 +84,8 @@ export interface BuildingEntity {
   active: boolean;
   /** 벨트/지하 입구 합류 라운드로빈 커서: 다음 우선 입력 측 방향(0..3) */
   inputCursor: Direction;
+  /** 채굴기/생산 설비 연속 비가동 틱(병목 표시용, 상한 IDLE_TICKS_CAP) */
+  idleTicks: number;
 }
 
 export interface HubStats {
@@ -92,6 +94,20 @@ export interface HubStats {
   /** 초 단위 60칸 링 버퍼(분당 처리량 집계용) */
   buckets: Record<ItemId, number[]>;
   bucketIndex: number;
+  /** 10초 단위 60칸 링 버퍼(최근 10분 처리량 그래프용) */
+  history: Record<ItemId, number[]>;
+  historyIndex: number;
+}
+
+export type ResearchId = 'logistics' | 'electronics' | 'electricity' | 'automation';
+
+export interface ResearchState {
+  /** 진행 중인 연구(없으면 null) */
+  active: ResearchId | null;
+  /** 연구별 투입 누적량(연구 전환 시에도 보존) */
+  progress: Record<ResearchId, ItemStacks>;
+  /** 완료한 연구(완료 순서) */
+  completed: ResearchId[];
 }
 
 export interface WorldState {
@@ -109,10 +125,19 @@ export interface WorldState {
   nextId: number;
   hubId: number;
   stats: HubStats;
+  /** 허브 재고(납품 시 증가, 건설·연구로 소모) */
+  inventory: Record<ItemId, number>;
+  /** 샌드박스 모드: 건설 비용·해금 무시 */
+  sandbox: boolean;
+  research: ResearchState;
 }
 
+/** v2 세이브의 건물 레코드(idleTicks 없음) */
+export type BuildingEntityV2 = Omit<BuildingEntity, 'idleTicks'>;
 /** v1 세이브의 건물 레코드(inputCursor 없음, v1 아이템/건물만 존재) */
-export type BuildingEntityV1 = Omit<BuildingEntity, 'inputCursor'>;
+export type BuildingEntityV1 = Omit<BuildingEntityV2, 'inputCursor'>;
+/** v1/v2 통계(10분 이력 없음) */
+export type HubStatsV2 = Omit<HubStats, 'history' | 'historyIndex'>;
 
 export interface SaveSnapshotV1 {
   schemaVersion: 1;
@@ -123,7 +148,7 @@ export interface SaveSnapshotV1 {
   nextId: number;
   hubId: number;
   buildings: BuildingEntityV1[];
-  stats: HubStats;
+  stats: HubStatsV2;
 }
 
 export interface SaveSnapshotV2 {
@@ -134,8 +159,23 @@ export interface SaveSnapshotV2 {
   tick: number;
   nextId: number;
   hubId: number;
+  buildings: BuildingEntityV2[];
+  stats: HubStatsV2;
+}
+
+export interface SaveSnapshotV3 {
+  schemaVersion: 3;
+  seed: number;
+  width: number;
+  height: number;
+  tick: number;
+  nextId: number;
+  hubId: number;
   buildings: BuildingEntity[];
   stats: HubStats;
+  inventory: Record<ItemId, number>;
+  sandbox: boolean;
+  research: ResearchState;
 }
 
 export type PlaceResult = { ok: true; id: number } | { ok: false; reason: string };

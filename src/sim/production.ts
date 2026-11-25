@@ -1,9 +1,11 @@
 import {
+  BOTTLENECK_IDLE_TICKS,
   CHEST_CAPACITY,
   FUEL_CAP,
   FUEL_TICKS_PER_COAL,
   GENERATOR_FUEL_CAP,
   GENERATOR_TICKS_PER_COAL,
+  IDLE_TICKS_CAP,
   ITEM_IDS,
   MACHINE_INPUT_CAP,
   MACHINE_OUTPUT_CAP,
@@ -13,6 +15,8 @@ import {
   RESOURCE_BY_CODE,
   STATS_BUCKET_COUNT,
   STATS_BUCKET_TICKS,
+  STATS_HISTORY_COUNT,
+  STATS_HISTORY_TICKS,
 } from './registry';
 import type { RecipeSpec } from './registry';
 import type { BuildingEntity, ItemId, ItemStacks, WorldState } from './types';
@@ -110,21 +114,30 @@ export function generatorHasFuel(b: BuildingEntity): boolean {
   return b.fuelTicks > 0 || count(b.input, 'coal') > 0;
 }
 
-/** 허브 납품 처리(항상 수락) */
+/** 허브 납품 처리(항상 수락): 누적·분당 통계·10분 이력·재고 증가 */
 export function hubAccept(world: WorldState, item: ItemId): boolean {
   const stats = world.stats;
   stats.delivered[item] += 1;
   const bucket = stats.buckets[item];
   bucket[stats.bucketIndex] = (bucket[stats.bucketIndex] ?? 0) + 1;
+  const hist = stats.history[item];
+  hist[stats.historyIndex] = (hist[stats.historyIndex] ?? 0) + 1;
+  world.inventory[item] += 1;
   return true;
 }
 
-/** 초 단위 링 버퍼 회전(매 STATS_BUCKET_TICKS 틱) */
+/** 링 버퍼 회전: 초 단위(매 STATS_BUCKET_TICKS) + 10초 단위 이력(매 STATS_HISTORY_TICKS) */
 export function rollStats(world: WorldState): void {
-  if (world.tick === 0 || world.tick % STATS_BUCKET_TICKS !== 0) return;
+  if (world.tick === 0) return;
   const stats = world.stats;
-  stats.bucketIndex = (stats.bucketIndex + 1) % STATS_BUCKET_COUNT;
-  for (const id of ITEM_IDS) stats.buckets[id][stats.bucketIndex] = 0;
+  if (world.tick % STATS_BUCKET_TICKS === 0) {
+    stats.bucketIndex = (stats.bucketIndex + 1) % STATS_BUCKET_COUNT;
+    for (const id of ITEM_IDS) stats.buckets[id][stats.bucketIndex] = 0;
+  }
+  if (world.tick % STATS_HISTORY_TICKS === 0) {
+    stats.historyIndex = (stats.historyIndex + 1) % STATS_HISTORY_COUNT;
+    for (const id of ITEM_IDS) stats.history[id][stats.historyIndex] = 0;
+  }
 }
 
 /** 최근 60초 기준 분당 납품량 */
@@ -249,4 +262,70 @@ export function takeOutput(b: BuildingEntity, id: ItemId): void {
 /** 설비 내부에 보관 중인 전체 아이템 수(보존 법칙 검증용) */
 export function heldItemCount(b: BuildingEntity): number {
   return stackTotal(b.input) + stackTotal(b.output) + (b.item ? 1 : 0);
+}
+
+/** 채굴기/생산 설비의 연속 비가동 틱 갱신(생산 단계 직후 호출) */
+export function updateIdle(b: BuildingEntity): void {
+  b.idleTicks = b.active ? 0 : Math.min(b.idleTicks + 1, IDLE_TICKS_CAP);
+}
+
+/** 설비 상태 코드(병목 분석). 할당 없는 정수 상수. */
+export const MachineStatus = {
+  WORKING: 0,
+  OUTPUT_BLOCKED: 1,
+  INPUT_STARVED: 2,
+  NO_POWER: 3,
+  NO_FUEL: 4,
+  NO_RECIPE: 5,
+  NO_RESOURCE: 6,
+} as const;
+export type MachineStatusCode = (typeof MachineStatus)[keyof typeof MachineStatus];
+
+export const MACHINE_STATUS_LABELS: readonly string[] = ['가동 중', '출력 막힘', '입력 부족', '전력 없음', '연료 없음', '레시피 없음', '자원 없음'];
+
+/**
+ * 채굴기/생산 설비가 대기 중인 사유(가동 중이거나 대상이 아니면 WORKING).
+ * @param satisfaction 전력 만족도(비전력 설비는 1)
+ */
+export function machineStatus(world: WorldState, b: BuildingEntity, satisfaction: number): MachineStatusCode {
+  if (b.active) return MachineStatus.WORKING;
+  if (b.kind === 'miner' || b.kind === 'electric_miner') {
+    if (resourceUnder(world, b) === null) return MachineStatus.NO_RESOURCE;
+    if (stackTotal(b.output) >= MINER_OUTPUT_CAP) return MachineStatus.OUTPUT_BLOCKED;
+    if (b.kind === 'electric_miner' && satisfaction <= 0) return MachineStatus.NO_POWER;
+    return MachineStatus.WORKING;
+  }
+  if (b.kind !== 'furnace' && b.kind !== 'assembler' && b.kind !== 'electric_assembler') return MachineStatus.WORKING;
+  const recipe = recipeOf(b);
+  if (!recipe) return b.kind === 'furnace' ? MachineStatus.INPUT_STARVED : MachineStatus.NO_RECIPE;
+  if (b.progress === 0) {
+    let blocked = false;
+    let starved = false;
+    for (const id of ITEM_IDS) {
+      const out = recipe.outputs[id];
+      if (out !== undefined && count(b.output, id) + out > MACHINE_OUTPUT_CAP) blocked = true;
+      const need = recipe.inputs[id];
+      if (need !== undefined && count(b.input, id) < need) starved = true;
+    }
+    if (blocked) return MachineStatus.OUTPUT_BLOCKED;
+    if (starved) return MachineStatus.INPUT_STARVED;
+  }
+  if (b.kind === 'electric_assembler' && satisfaction <= 0) return MachineStatus.NO_POWER;
+  if (b.kind === 'furnace' && b.fuelTicks <= 0 && count(b.input, 'coal') <= 0) return MachineStatus.NO_FUEL;
+  return MachineStatus.WORKING;
+}
+
+/** 병목 표시 대상 상태: 연속 비가동 BOTTLENECK_IDLE_TICKS 이상일 때만 사유를 반환(1틱 깜박임 억제). */
+export function bottleneckStatus(world: WorldState, b: BuildingEntity, satisfaction: number): MachineStatusCode {
+  if (b.idleTicks < BOTTLENECK_IDLE_TICKS) return MachineStatus.WORKING;
+  return machineStatus(world, b, satisfaction);
+}
+
+/** 최근 10분 이력(오래된 칸 → 최신 칸 순서로 out에 기록, 10초당 개수) */
+export function deliveryHistory(world: WorldState, item: ItemId, out: number[]): number[] {
+  const hist = world.stats.history[item];
+  const n = hist.length;
+  out.length = n;
+  for (let i = 0; i < n; i++) out[i] = hist[(world.stats.historyIndex + 1 + i) % n] ?? 0;
+  return out;
 }

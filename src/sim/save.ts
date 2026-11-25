@@ -1,9 +1,25 @@
-import { BUILDINGS, ITEM_IDS, RECIPES, STATS_BUCKET_COUNT, isBuildingKind, isItemId, isMachineKind, isMinerKind, isRecipeId, recipeClassOf } from './registry';
+import {
+  BUILDINGS,
+  ITEM_IDS,
+  RECIPES,
+  RESEARCH,
+  RESEARCH_IDS,
+  STATS_BUCKET_COUNT,
+  STATS_HISTORY_COUNT,
+  isBuildingKind,
+  isItemId,
+  isMachineKind,
+  isMinerKind,
+  isRecipeId,
+  isResearchId,
+  recipeClassOf,
+} from './registry';
 import { createEmptyStats, generateResources, stampOccupancy } from './worldGen';
+import { createResearchState } from './research';
 import { isDirection } from './types';
-import type { BuildingEntity, HubStats, ItemId, ItemStacks, SaveSnapshotV2, WorldState } from './types';
+import type { BuildingEntity, HubStats, ItemId, ItemStacks, ResearchId, ResearchState, SaveSnapshotV3, WorldState } from './types';
 
-export const SAVE_SCHEMA_VERSION = 2;
+export const SAVE_SCHEMA_VERSION = 3;
 const MAX_MAP_SIZE = 256;
 
 export type LoadResult = { ok: true; world: WorldState } | { ok: false; error: string };
@@ -34,23 +50,38 @@ function cloneBuilding(b: BuildingEntity): BuildingEntity {
     cooldown: b.cooldown,
     active: b.active,
     inputCursor: b.inputCursor,
+    idleTicks: b.idleTicks,
   };
 }
 
 function cloneStats(s: HubStats): HubStats {
   const delivered = {} as Record<ItemId, number>;
   const buckets = {} as Record<ItemId, number[]>;
+  const history = {} as Record<ItemId, number[]>;
   for (const id of ITEM_IDS) {
     delivered[id] = s.delivered[id];
     buckets[id] = s.buckets[id].slice();
+    history[id] = s.history[id].slice();
   }
-  return { delivered, buckets, bucketIndex: s.bucketIndex };
+  return { delivered, buckets, bucketIndex: s.bucketIndex, history, historyIndex: s.historyIndex };
+}
+
+function cloneInventory(inv: Record<ItemId, number>): Record<ItemId, number> {
+  const out = {} as Record<ItemId, number>;
+  for (const id of ITEM_IDS) out[id] = inv[id];
+  return out;
+}
+
+function cloneResearch(r: ResearchState): ResearchState {
+  const progress = {} as Record<ResearchId, ItemStacks>;
+  for (const id of RESEARCH_IDS) progress[id] = cloneStacks(r.progress[id]);
+  return { active: r.active, progress, completed: r.completed.slice() };
 }
 
 /** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드로 재생성, 전력망은 파생 상태). */
-export function serializeWorld(world: WorldState): SaveSnapshotV2 {
+export function serializeWorld(world: WorldState): SaveSnapshotV3 {
   return {
-    schemaVersion: 2,
+    schemaVersion: 3,
     seed: world.seed,
     width: world.width,
     height: world.height,
@@ -59,6 +90,9 @@ export function serializeWorld(world: WorldState): SaveSnapshotV2 {
     hubId: world.hubId,
     buildings: world.buildingList.map(cloneBuilding),
     stats: cloneStats(world.stats),
+    inventory: cloneInventory(world.inventory),
+    sandbox: world.sandbox,
+    research: cloneResearch(world.research),
   };
 }
 
@@ -101,6 +135,30 @@ export function migrateV1toV2(data: Record<string, unknown>): Record<string, unk
   return { ...data, schemaVersion: 2, buildings, stats };
 }
 
+/**
+ * v2 → v3 마이그레이션(순수 함수, 입력 비변경).
+ * - 모든 건물에 idleTicks = 0 추가
+ * - 통계에 10분 이력(history, 0으로 채움)·historyIndex = 0 추가
+ * - 기존 세이브는 무료 건설 시절 데이터이므로 sandbox = true(전 건물 해금·무료 유지)
+ * - 허브 재고 = 누적 납품량 복사(샌드박스를 끄면 연구·건설 재원으로 사용), 연구 진행 없음
+ * 구조 검증은 하지 않는다(후속 v3 검증이 담당).
+ */
+export function migrateV2toV3(data: Record<string, unknown>): Record<string, unknown> {
+  const buildings = Array.isArray(data.buildings)
+    ? data.buildings.map((b) => (isRecord(b) ? { ...b, idleTicks: 0 } : b))
+    : data.buildings;
+  let stats = data.stats;
+  let inventory: unknown = undefined;
+  if (isRecord(stats)) {
+    const history: Record<string, number[]> = {};
+    for (const id of ITEM_IDS) history[id] = new Array<number>(STATS_HISTORY_COUNT).fill(0);
+    if (isRecord(stats.delivered)) inventory = { ...stats.delivered };
+    stats = { ...stats, history, historyIndex: 0 };
+  }
+  const research = { active: null, progress: {}, completed: [] };
+  return { ...data, schemaVersion: 3, buildings, stats, inventory, sandbox: true, research };
+}
+
 function parseStacks(v: unknown, path: string): ItemStacks | string {
   if (!isRecord(v)) return `${path}: 객체가 아닙니다.`;
   const out: ItemStacks = {};
@@ -134,6 +192,7 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
   if (!isFiniteNonNeg(v.cooldown)) return `${p}.cooldown이 유효하지 않습니다.`;
   if (typeof v.active !== 'boolean') return `${p}.active가 유효하지 않습니다.`;
   if (!isDirection(v.inputCursor)) return `${p}.inputCursor가 유효하지 않습니다.`;
+  if (!isNonNegInt(v.idleTicks)) return `${p}.idleTicks가 유효하지 않습니다.`;
   return {
     id: v.id,
     kind: v.kind,
@@ -150,37 +209,96 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
     cooldown: v.cooldown,
     active: v.active,
     inputCursor: v.inputCursor,
+    idleTicks: v.idleTicks,
   };
+}
+
+function parseRing(v: unknown, length: number): number[] | null {
+  if (!Array.isArray(v) || v.length !== length || !v.every(isNonNegInt)) return null;
+  return v.slice() as number[];
 }
 
 function parseStats(v: unknown): HubStats | string {
   if (!isRecord(v)) return 'stats: 객체가 아닙니다.';
-  if (!isRecord(v.delivered) || !isRecord(v.buckets)) return 'stats 구조가 유효하지 않습니다.';
+  if (!isRecord(v.delivered) || !isRecord(v.buckets) || !isRecord(v.history)) return 'stats 구조가 유효하지 않습니다.';
   if (!isNonNegInt(v.bucketIndex) || v.bucketIndex >= STATS_BUCKET_COUNT) return 'stats.bucketIndex가 유효하지 않습니다.';
+  if (!isNonNegInt(v.historyIndex) || v.historyIndex >= STATS_HISTORY_COUNT) return 'stats.historyIndex가 유효하지 않습니다.';
   const stats = createEmptyStats();
   for (const id of ITEM_IDS) {
     const d = v.delivered[id];
     if (!isNonNegInt(d)) return `stats.delivered.${id}가 유효하지 않습니다.`;
     stats.delivered[id] = d;
-    const bucket = v.buckets[id];
-    if (!Array.isArray(bucket) || bucket.length !== STATS_BUCKET_COUNT || !bucket.every(isNonNegInt)) {
-      return `stats.buckets.${id}가 유효하지 않습니다.`;
-    }
-    stats.buckets[id] = bucket.slice();
+    const bucket = parseRing(v.buckets[id], STATS_BUCKET_COUNT);
+    if (!bucket) return `stats.buckets.${id}가 유효하지 않습니다.`;
+    stats.buckets[id] = bucket;
+    const hist = parseRing(v.history[id], STATS_HISTORY_COUNT);
+    if (!hist) return `stats.history.${id}가 유효하지 않습니다.`;
+    stats.history[id] = hist;
   }
   stats.bucketIndex = v.bucketIndex;
+  stats.historyIndex = v.historyIndex;
   return stats;
 }
 
+function parseInventory(v: unknown): Record<ItemId, number> | string {
+  if (!isRecord(v)) return 'inventory: 객체가 아닙니다.';
+  for (const key of Object.keys(v)) if (!isItemId(key)) return `inventory: 알 수 없는 아이템 '${key}'`;
+  const inv = {} as Record<ItemId, number>;
+  for (const id of ITEM_IDS) {
+    const n = v[id];
+    if (!isNonNegInt(n)) return `inventory.${id}가 유효하지 않습니다.`;
+    inv[id] = n;
+  }
+  return inv;
+}
+
+/** 연구 상태 검증: 완료 목록 중복·선행 미충족, 진행량 범위(0..비용), 활성 연구 유효성 */
+function parseResearch(v: unknown): ResearchState | string {
+  if (!isRecord(v)) return 'research: 객체가 아닙니다.';
+  const state = createResearchState();
+  if (!Array.isArray(v.completed)) return 'research.completed가 배열이 아닙니다.';
+  for (const id of v.completed) {
+    if (!isResearchId(id)) return `research.completed: 알 수 없는 연구 '${String(id)}'`;
+    if (state.completed.includes(id)) return `research.completed: 중복 '${id}'`;
+    for (const req of RESEARCH[id].requires) {
+      if (!state.completed.includes(req)) return `research.completed: '${id}'의 선행 연구 '${req}' 미완료`;
+    }
+    state.completed.push(id);
+  }
+  if (!isRecord(v.progress)) return 'research.progress: 객체가 아닙니다.';
+  for (const [key, value] of Object.entries(v.progress)) {
+    if (!isResearchId(key)) return `research.progress: 알 수 없는 연구 '${key}'`;
+    const stacks = parseStacks(value, `research.progress.${key}`);
+    if (typeof stacks === 'string') return stacks;
+    const cost = RESEARCH[key].cost;
+    for (const item of ITEM_IDS) {
+      const n = stacks[item];
+      if (n === undefined) continue;
+      const need = cost[item];
+      if (need === undefined || n > need) return `research.progress.${key}.${item}가 비용 범위를 벗어났습니다.`;
+    }
+    state.progress[key] = stacks;
+  }
+  if (v.active !== null) {
+    if (!isResearchId(v.active)) return 'research.active가 유효하지 않습니다.';
+    if (state.completed.includes(v.active)) return 'research.active가 이미 완료된 연구입니다.';
+    if (!RESEARCH[v.active].requires.every((r) => state.completed.includes(r))) return 'research.active의 선행 연구가 미완료입니다.';
+    state.active = v.active;
+  }
+  return state;
+}
+
 /**
- * 손상 방어 역직렬화. v1은 migrateV1toV2로 변환 후 v2 규칙으로 검증한다.
- * 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성, 채굴기 자원 위치를 검증하며
+ * 손상 방어 역직렬화. v1 → v2 → v3 순으로 마이그레이션 후 v3 규칙으로 검증한다.
+ * 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성, 채굴기 자원 위치, 재고·연구 상태를 검증하며
  * 실패 시 예외 대신 오류 메시지를 반환한다.
  */
 export function deserializeWorld(raw: unknown): LoadResult {
   const fail = (error: string): LoadResult => ({ ok: false, error });
   if (!isRecord(raw)) return fail('세이브 데이터가 객체가 아닙니다.');
-  const data = raw.schemaVersion === 1 ? migrateV1toV2(raw) : raw;
+  let data = raw;
+  if (data.schemaVersion === 1) data = migrateV1toV2(data);
+  if (data.schemaVersion === 2) data = migrateV2toV3(data);
   if (data.schemaVersion !== SAVE_SCHEMA_VERSION) return fail(`지원하지 않는 schemaVersion: ${String(raw.schemaVersion)}`);
   if (!isNonNegInt(data.seed) || data.seed > 0xffffffff) return fail('seed가 유효하지 않습니다.');
   const { width, height } = data;
@@ -193,6 +311,11 @@ export function deserializeWorld(raw: unknown): LoadResult {
   if (!Array.isArray(data.buildings)) return fail('buildings가 배열이 아닙니다.');
   const stats = parseStats(data.stats);
   if (typeof stats === 'string') return fail(stats);
+  const inventory = parseInventory(data.inventory);
+  if (typeof inventory === 'string') return fail(inventory);
+  if (typeof data.sandbox !== 'boolean') return fail('sandbox가 유효하지 않습니다.');
+  const research = parseResearch(data.research);
+  if (typeof research === 'string') return fail(research);
 
   const world: WorldState = {
     seed: data.seed,
@@ -206,6 +329,9 @@ export function deserializeWorld(raw: unknown): LoadResult {
     nextId: data.nextId,
     hubId: data.hubId,
     stats,
+    inventory,
+    sandbox: data.sandbox,
+    research,
   };
 
   let hubCount = 0;

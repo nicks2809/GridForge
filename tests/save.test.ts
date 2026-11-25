@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { migrateV1toV2 } from '../src/sim/save';
+import { migrateV1toV2, migrateV2toV3 } from '../src/sim/save';
 import { beltLoop, buildRealTerrainPowered, newEngine } from './helpers';
 // v1 코드(커밋 94dd540)로 실제 생성한 세이브(시드 2024, tick 613)
 import v1Json from './fixtures/save-v1.json?raw';
+// v2 코드(커밋 f4bc2bb)로 실제 생성한 세이브(시드 2025, tick 640: 생산 라인·전력·지하 벨트·분배기·상자)
+import v2FixtureJson from './fixtures/save-v2.json?raw';
 
 /**
  * 시드 지형(강제 자원 지정 없이)만으로 생산 라인을 구성한다.
@@ -113,7 +115,7 @@ describe('save', () => {
       expect(stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
     });
 
-    it('v1 세이브를 불러와 상태를 보존하고 v2로 재저장·재로드 후 동일하게 진행한다', () => {
+    it('v1 세이브를 불러와 상태를 보존하고 현재 버전(v3)으로 재저장·재로드 후 동일하게 진행한다', () => {
       const raw = JSON.parse(v1Json);
       const r = SimulationEngine.fromJSON(v1Json);
       if (!r.ok) throw new Error(r.error);
@@ -128,9 +130,9 @@ describe('save', () => {
       );
       expect(e.countHeldItems()).toBe(heldV1);
 
-      const v2Json = JSON.stringify(e.serialize());
-      expect(JSON.parse(v2Json).schemaVersion).toBe(2);
-      const r2 = SimulationEngine.fromJSON(v2Json);
+      const v3Json = JSON.stringify(e.serialize());
+      expect(JSON.parse(v3Json).schemaVersion).toBe(3);
+      const r2 = SimulationEngine.fromJSON(v3Json);
       if (!r2.ok) throw new Error(r2.error);
       e.stepMany(1200);
       r2.engine.stepMany(1200);
@@ -166,5 +168,134 @@ describe('save', () => {
     a.stepMany(900);
     r.engine.stepMany(900);
     expect(JSON.stringify(r.engine.serialize())).toBe(JSON.stringify(a.serialize()));
+  });
+
+  it('진행 모드(재고·연구 진행·10분 이력·idleTicks)도 저장 후 동일하게 진행한다', () => {
+    const a = SimulationEngine.create(4242, { sandbox: false });
+    buildRealTerrainLine(a);
+    expect(a.startResearch('logistics').ok).toBe(true);
+    a.stepMany(4321);
+    const snap = a.serialize();
+    expect(snap.schemaVersion).toBe(3);
+    expect(snap.sandbox).toBe(false);
+    expect(snap.research.active).toBe('logistics');
+    // 시작 재고(철판 150 - 건설 28)에서 철판 30 전량, 톱니 9개(시작 12 - 조립기 3) 투입
+    expect(snap.research.progress.logistics).toEqual({ iron_plate: 30, gear: 9 });
+    expect(snap.inventory.iron_plate).toBe(150 - 28 - 30);
+    // 라인 끝 벨트가 막혀 설비가 장시간 비가동 → idleTicks 누적
+    expect(snap.buildings.some((b) => b.idleTicks > 100)).toBe(true);
+    const json = JSON.stringify(snap);
+    const r = SimulationEngine.fromJSON(json);
+    if (!r.ok) throw new Error(r.error);
+    expect(JSON.stringify(r.engine.serialize())).toBe(json);
+    a.stepMany(2000);
+    r.engine.stepMany(2000);
+    expect(JSON.stringify(r.engine.serialize())).toBe(JSON.stringify(a.serialize()));
+  });
+
+  describe('v2 → v3 마이그레이션', () => {
+    it('픽스처는 v2 형식이다(idleTicks·재고·연구·10분 이력 없음)', () => {
+      const raw = JSON.parse(v2FixtureJson);
+      expect(raw.schemaVersion).toBe(2);
+      expect(raw.buildings.every((b: Record<string, unknown>) => !('idleTicks' in b) && 'inputCursor' in b)).toBe(true);
+      expect('inventory' in raw || 'research' in raw || 'sandbox' in raw || 'history' in raw.stats).toBe(false);
+    });
+
+    it('migrateV2toV3는 입력을 변경하지 않는 순수 함수다', () => {
+      const raw = JSON.parse(v2FixtureJson);
+      const before = JSON.stringify(raw);
+      const m = migrateV2toV3(raw);
+      expect(JSON.stringify(raw)).toBe(before);
+      expect(m.schemaVersion).toBe(3);
+      expect(m.sandbox).toBe(true);
+      expect((m.buildings as Array<Record<string, unknown>>).every((b) => b.idleTicks === 0)).toBe(true);
+      expect(m.inventory).toEqual(raw.stats.delivered);
+      expect(m.inventory).not.toBe(raw.stats.delivered);
+      const stats = m.stats as { history: Record<string, number[]>; historyIndex: number };
+      expect(stats.history.circuit).toHaveLength(60);
+      expect(stats.historyIndex).toBe(0);
+      expect(m.research).toEqual({ active: null, progress: {}, completed: [] });
+    });
+
+    it('v2 세이브를 불러오면 샌드박스로 전 건물이 해금되고 재고 = 누적 납품량이다', () => {
+      const raw = JSON.parse(v2FixtureJson);
+      const r = SimulationEngine.fromJSON(v2FixtureJson);
+      if (!r.ok) throw new Error(r.error);
+      const e = r.engine;
+      expect(e.tick).toBe(raw.tick);
+      expect(e.world.buildingList.length).toBe(raw.buildings.length);
+      expect(e.sandbox).toBe(true);
+      expect(e.isUnlocked('electric_assembler')).toBe(true);
+      expect(e.inventory.iron_plate).toBe(raw.stats.delivered.iron_plate);
+      expect(e.world.research.completed).toEqual([]);
+      const held = raw.buildings.reduce(
+        (s: number, b: { item: string | null; input: Record<string, number>; output: Record<string, number> }) =>
+          s + (b.item ? 1 : 0) + Object.values(b.input).reduce((a, n) => a + n, 0) + Object.values(b.output).reduce((a, n) => a + n, 0),
+        0,
+      );
+      expect(e.countHeldItems()).toBe(held);
+      // v3 재저장·재로드 후 동일 진행
+      const json = JSON.stringify(e.serialize());
+      const r2 = SimulationEngine.fromJSON(json);
+      if (!r2.ok) throw new Error(r2.error);
+      e.stepMany(1500);
+      r2.engine.stepMany(1500);
+      expect(JSON.stringify(r2.engine.serialize())).toBe(JSON.stringify(e.serialize()));
+      expect(e.world.stats.delivered.iron_plate).toBeGreaterThan(raw.stats.delivered.iron_plate);
+    });
+
+    it('v2 세이브에서 샌드박스를 끄면 미해금 건물은 배치할 수 없다', () => {
+      const r = SimulationEngine.fromJSON(v2FixtureJson);
+      if (!r.ok) throw new Error(r.error);
+      r.engine.setSandbox(false);
+      expect(r.engine.isUnlocked('pole')).toBe(false);
+      expect(r.engine.isUnlocked('belt')).toBe(true);
+    });
+
+    it('손상된 v2 세이브는 마이그레이션 후에도 거부된다', () => {
+      const raw = JSON.parse(v2FixtureJson);
+      raw.buildings[2].inputCursor = 9;
+      expect(SimulationEngine.fromSnapshot(raw).ok).toBe(false);
+    });
+  });
+
+  describe('v3 손상 데이터 거부', () => {
+    const base = () => {
+      const e = SimulationEngine.create(5, { sandbox: false });
+      return JSON.parse(JSON.stringify(e.serialize()));
+    };
+    const cases: Array<[string, (d: any) => unknown]> = [
+      ['inventory 누락', (d) => ({ ...d, inventory: undefined })],
+      ['inventory 음수', (d) => ({ ...d, inventory: { ...d.inventory, gear: -1 } })],
+      ['inventory 알 수 없는 아이템', (d) => ({ ...d, inventory: { ...d.inventory, gold: 1 } })],
+      ['sandbox 타입 오류', (d) => ({ ...d, sandbox: 'yes' })],
+      ['research 누락', (d) => ({ ...d, research: undefined })],
+      ['알 수 없는 연구 완료', (d) => ({ ...d, research: { ...d.research, completed: ['warp'] } })],
+      ['연구 완료 중복', (d) => ({ ...d, research: { ...d.research, completed: ['logistics', 'logistics'] } })],
+      ['선행 미충족 완료', (d) => ({ ...d, research: { ...d.research, completed: ['electricity'] } })],
+      ['선행 미충족 활성 연구', (d) => ({ ...d, research: { ...d.research, active: 'automation' } })],
+      ['완료된 연구가 활성', (d) => ({ ...d, research: { ...d.research, completed: ['logistics'], active: 'logistics' } })],
+      ['진행량 비용 초과', (d) => ({ ...d, research: { ...d.research, progress: { logistics: { gear: 999 } } } })],
+      ['비용에 없는 아이템 진행', (d) => ({ ...d, research: { ...d.research, progress: { logistics: { coal: 1 } } } })],
+      ['idleTicks 누락', (d) => ({ ...d, buildings: [{ ...d.buildings[0], idleTicks: undefined }] })],
+      ['history 길이 오류', (d) => ({ ...d, stats: { ...d.stats, history: { ...d.stats.history, gear: [1] } } })],
+      ['historyIndex 범위 초과', (d) => ({ ...d, stats: { ...d.stats, historyIndex: 60 } })],
+    ];
+    for (const [name, mutate] of cases) {
+      it(name, () => {
+        const r = SimulationEngine.fromSnapshot(mutate(base()));
+        expect(r.ok).toBe(false);
+        if (!r.ok) expect(r.error.length).toBeGreaterThan(0);
+      });
+    }
+
+    it('정상 v3 진행 상태(완료 + 부분 진행 + 활성)는 수락된다', () => {
+      const d = base();
+      d.research = { active: 'electricity', progress: { electricity: { gear: 3 } }, completed: ['electronics'] };
+      const r = SimulationEngine.fromSnapshot(d);
+      if (!r.ok) throw new Error(r.error);
+      expect(r.engine.world.research.progress.electricity.gear).toBe(3);
+      expect(r.engine.world.research.progress.logistics).toEqual({});
+    });
   });
 });

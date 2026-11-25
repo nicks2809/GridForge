@@ -1,4 +1,6 @@
-import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_WIDTH, STATS_BUCKET_COUNT } from './registry';
+import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_WIDTH, STATS_BUCKET_COUNT, STATS_HISTORY_COUNT } from './registry';
+import { createInventory } from './economy';
+import { createResearchState } from './research';
 import type { BuildingEntity, BuildingKind, Direction, HubStats, ItemId, WorldState } from './types';
 
 /** 시드 기반 32비트 PRNG(mulberry32). 반환값 범위 [0, 1). */
@@ -94,11 +96,13 @@ export function generateResources(seed: number, width = MAP_WIDTH, height = MAP_
 export function createEmptyStats(): HubStats {
   const delivered = {} as Record<ItemId, number>;
   const buckets = {} as Record<ItemId, number[]>;
+  const history = {} as Record<ItemId, number[]>;
   for (const id of ITEM_IDS) {
     delivered[id] = 0;
     buckets[id] = new Array<number>(STATS_BUCKET_COUNT).fill(0);
+    history[id] = new Array<number>(STATS_HISTORY_COUNT).fill(0);
   }
-  return { delivered, buckets, bucketIndex: 0 };
+  return { delivered, buckets, bucketIndex: 0, history, historyIndex: 0 };
 }
 
 export function createBuilding(id: number, kind: BuildingKind, x: number, y: number, dir: Direction): BuildingEntity {
@@ -118,6 +122,7 @@ export function createBuilding(id: number, kind: BuildingKind, x: number, y: num
     cooldown: 0,
     active: false,
     inputCursor: 0,
+    idleTicks: 0,
   };
 }
 
@@ -131,8 +136,11 @@ export function stampOccupancy(world: WorldState, b: BuildingEntity, value: numb
   }
 }
 
-/** 신규 월드 생성(자원 지형 + 중앙 허브). */
-export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT): WorldState {
+/**
+ * 신규 월드 생성(자원 지형 + 중앙 허브 + 시작 재고).
+ * @param sandbox true면 건설 비용·해금을 무시한다(헤드리스 기본값, 하위 호환).
+ */
+export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT, sandbox = true): WorldState {
   const normalizedSeed = seed >>> 0;
   const world: WorldState = {
     seed: normalizedSeed,
@@ -146,6 +154,9 @@ export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT
     nextId: 1,
     hubId: 0,
     stats: createEmptyStats(),
+    inventory: createInventory(),
+    sandbox,
+    research: createResearchState(),
   };
   const origin = hubOrigin(width, height);
   const hub = createBuilding(world.nextId++, 'hub', origin.x, origin.y, 0);
