@@ -131,7 +131,7 @@ describe('blueprint (청사진)', () => {
       ],
     };
     const cost = blueprintCost(bp);
-    expect(cost).toEqual({ iron_plate: 2 + BUILD_COSTS.assembler.iron_plate!, gear: BUILD_COSTS.assembler.gear });
+    expect(cost).toEqual({ iron_plate: 2 + BUILD_COSTS.assembler.iron_plate! });
     const iron = e.inventory.iron_plate;
     const h = new CommandHistory(e);
     expect(h.pasteBlueprint(bp, 5, 5).ok).toBe(true);

@@ -179,9 +179,9 @@ describe('save', () => {
     expect(snap.schemaVersion).toBe(3);
     expect(snap.sandbox).toBe(false);
     expect(snap.research.active).toBe('logistics');
-    // 시작 재고(철판 150 - 건설 28)에서 철판 30 전량, 톱니 9개(시작 12 - 조립기 3) 투입
-    expect(snap.research.progress.logistics).toEqual({ iron_plate: 30, gear: 9 });
-    expect(snap.inventory.iron_plate).toBe(150 - 28 - 30);
+    // 시작 재고(철판 150 - 건설 31)에서 철판 30, 톱니 12(전량) 투입
+    expect(snap.research.progress.logistics).toEqual({ iron_plate: 30, gear: 12 });
+    expect(snap.inventory.iron_plate).toBe(150 - 31 - 30);
     // 라인 끝 벨트가 막혀 설비가 장시간 비가동 → idleTicks 누적
     expect(snap.buildings.some((b) => b.idleTicks > 100)).toBe(true);
     const json = JSON.stringify(snap);

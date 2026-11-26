@@ -392,7 +392,8 @@ export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
   chest: { iron_plate: 4 },
   miner: { iron_plate: 8 },
   furnace: { iron_plate: 6 },
-  assembler: { iron_plate: 9, gear: 3 },
+  // 톱니는 조립기로만 생산되므로 조립기 비용에 톱니를 넣으면 시작 톱니를 연구에 모두 쓴 경우 소프트락이 된다.
+  assembler: { iron_plate: 12 },
   electric_miner: { iron_plate: 10, gear: 4, circuit: 3 },
   electric_assembler: { iron_plate: 8, gear: 4, circuit: 4 },
   generator: { iron_plate: 12, gear: 6 },

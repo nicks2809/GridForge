@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { BUILD_COSTS, START_INVENTORY } from '../src/sim/registry';
+import { BUILD_COSTS, INITIAL_BUILDINGS, START_INVENTORY } from '../src/sim/registry';
 import { HUB_Y, beltLine, setResource } from './helpers';
 
 function progression(seed = 12345): SimulationEngine {
@@ -22,7 +22,7 @@ describe('economy (건설 비용 · 허브 재고)', () => {
     const gear0 = e.inventory.gear;
     expect(e.place('assembler', 5, 5, 1).ok).toBe(true);
     expect(e.inventory.iron_plate).toBe(iron0 - BUILD_COSTS.assembler.iron_plate!);
-    expect(e.inventory.gear).toBe(gear0 - BUILD_COSTS.assembler.gear!);
+    expect(e.inventory.gear).toBe(gear0 - (BUILD_COSTS.assembler.gear ?? 0));
     expect(e.remove(5, 5)).toBe(true);
     expect(e.inventory.iron_plate).toBe(iron0);
     expect(e.inventory.gear).toBe(gear0);
@@ -105,5 +105,17 @@ describe('economy (건설 비용 · 허브 재고)', () => {
     const iron = e.inventory.iron_plate;
     expect(e.place('miner', 3, 3, 1).ok).toBe(true);
     expect(e.inventory.iron_plate).toBe(iron - BUILD_COSTS.miner.iron_plate!);
+  });
+
+  it('소프트락 방지: 초기 해금 건물은 철판만으로 지을 수 있다(톱니를 연구에 모두 투입해도 조립기 건설 가능)', () => {
+    for (const k of INITIAL_BUILDINGS) {
+      const items = Object.keys(BUILD_COSTS[k]);
+      expect(items.every((id) => id === 'iron_plate')).toBe(true);
+    }
+    const e = progression();
+    e.startResearch('logistics');
+    e.step();
+    expect(e.inventory.gear).toBe(0);
+    expect(e.place('assembler', 5, 5, 1).ok).toBe(true);
   });
 });

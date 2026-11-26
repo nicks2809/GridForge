@@ -81,7 +81,7 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     mustPlace(e, 'assembler', 46, 31, 3);
     for (let x = 33; x <= 45; x++) mustPlace(e, 'belt', x, 31, 3);
     assertInventoryValid(e);
-    expect(e.inventory.iron_plate).toBe(150 - 124);
+    expect(e.inventory.iron_plate).toBe(150 - 127);
 
     // 1) 물류
     research(e, 'logistics');
