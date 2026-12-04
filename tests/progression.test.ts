@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { BUILDABLE_KINDS, ITEM_IDS, RECIPE_IDS, RESEARCH_IDS } from '../src/sim/registry';
+import { BUILDABLE_KINDS, ITEM_IDS, RECIPE_IDS, RESEARCH, RESEARCH_IDS } from '../src/sim/registry';
 import type { BuildingKind, Direction, ResearchId } from '../src/sim/types';
 import { setResource } from './helpers';
 
 /**
  * 3주차 완료 기준: 신규 맵(진행 모드)에서 시작 재고만으로 공장을 건설하고,
- * 허브 납품 → 연구 4종 → 전 건물·레시피 해금까지의 진행 루프가 실제 시뮬레이션으로 성립한다.
+ * 허브 납품 → 연구 6종(3주차 4종 + 4주차 회로망·로보틱스) → 전 건물·레시피 해금까지의 진행 루프가 실제 시뮬레이션으로 성립한다.
  * (자원 타일 위치만 테스트 전용으로 지정하며, 건설 비용·해금 규칙은 실제 게임과 동일)
  */
 describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금)', () => {
@@ -39,8 +39,9 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     return stepUntil(e, () => e.world.research.completed.includes(id), 30_000, `research ${id}`);
   }
 
-  it('시작 재고로 채굴·제련·조립 라인을 짓고 연구 4종을 완료해 모든 건물을 해금한다', () => {
+  it('시작 재고로 채굴·제련·조립 라인을 짓고 연구 6종을 완료해 모든 건물을 해금한다', () => {
     const e = SimulationEngine.create(31337, { sandbox: false });
+    const week4Kinds: BuildingKind[] = ['belt_sensor', 'logic_gate', 'drone_port', 'provider_chest', 'requester_chest'];
     expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([
       'splitter',
       'tunnel_in',
@@ -49,7 +50,9 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
       'electric_assembler',
       'generator',
       'pole',
+      ...week4Kinds,
     ]);
+    expect(e.isWireUnlocked()).toBe(false);
 
     // 자원 패치(테스트 전용 지정)
     setResource(e, 12, 31, 'iron_ore');
@@ -109,10 +112,9 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     research(e, 'automation');
     const doneTick = e.tick;
 
-    // 전 건물·레시피 해금
+    // 3주차 연구 4종 완료 → 3주차 건물·전 레시피 해금(4주차 건물은 회로망·로보틱스 연구 필요)
     expect(e.world.research.completed).toEqual(['logistics', 'electronics', 'electricity', 'automation']);
-    expect(RESEARCH_IDS.every((id) => e.world.research.completed.includes(id))).toBe(true);
-    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([]);
+    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual(week4Kinds);
     expect(RECIPE_IDS.filter((r) => !e.isRecipeUnlocked(r))).toEqual([]);
 
     // 전기 채굴기용 회로를 확보한 뒤 회로 조립기를 철거(비용 환불)하고 벨트로 되돌려 철판 납품 재개
@@ -131,5 +133,27 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     // 신규 맵 기준 진행 루프 소요 시간(게임 내 약 15분 이내)
     console.log(`[progression] 연구 4종 완료 tick=${e.world.research.completed.length === 4 ? doneTick : -1}, 전력 설비 건설 완료 tick=${e.tick}`);
     expect(e.tick).toBeLessThan(15 * 60 * 20);
+
+    // 5) 4주차: 회로 조립기를 다시 삽입해 회로를 비축 → 철판 라인 복구 → 회로망(신호) → 로보틱스(드론)
+    stepUntil(e, () => e.canAfford(asmCost), 10_000, 'assembler cost (circuit 2)');
+    expect(e.remove(16, 31)).toBe(true);
+    mustPlace(e, 'assembler', 16, 31, 1);
+    expect(e.setRecipe(16, 31, 'circuit')).toBe(true);
+    const circuitsNeeded = RESEARCH.circuit_network.cost.circuit! + RESEARCH.robotics.cost.circuit! + e.costOf('drone_port').circuit!;
+    stepUntil(e, () => e.inventory.circuit >= circuitsNeeded, 30_000, 'circuits for week 4 research');
+    expect(e.remove(16, 31)).toBe(true);
+    mustPlace(e, 'belt', 16, 31, 1);
+    research(e, 'circuit_network');
+    expect(e.isWireUnlocked()).toBe(true);
+    expect(e.isUnlocked('logic_gate')).toBe(true);
+    research(e, 'robotics');
+    expect(RESEARCH_IDS.every((id) => e.world.research.completed.includes(id))).toBe(true);
+    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([]);
+    stepUntil(e, () => e.canAfford(e.costOf('drone_port')), 20_000, 'drone port cost');
+    mustPlace(e, 'drone_port', 43, 22, 0);
+    expect(e.world.drones.length).toBe(2);
+    assertInventoryValid(e);
+    console.log(`[progression] 회로망·로보틱스 완료 및 드론 포트 건설 tick=${e.tick}`);
+    expect(e.tick).toBeLessThan(30 * 60 * 20);
   });
 });

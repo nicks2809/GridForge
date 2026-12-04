@@ -13,12 +13,23 @@ import {
 import type { MachineStatusCode } from './production';
 import { PowerSystem } from './power';
 import type { PowerGrid, PowerStats } from './power';
+import { SignalSystem, isSignalOff } from './signals';
+import { DroneSystem, droneCargo } from './drones';
+import { explorationCost, minableResourceAt, planExploration, remainingAt, stampExploration } from './deposits';
 import {
   BUILDINGS,
+  GATE_CONST_MAX,
+  CHEST_CAPACITY,
   MAP_HEIGHT,
   MAP_WIDTH,
   RECIPES,
+  RESEARCH,
   RESOURCE_BY_CODE,
+  WIRE_COST,
+  WIRE_UNLOCKED_BY,
+  isControllable,
+  isGateOp,
+  isItemId,
   isMachineKind,
   isMinerKind,
   isOutputKind,
@@ -40,6 +51,7 @@ import { deserializeWorld, parseSave, serializeWorld } from './save';
 import { TransportSolver, acceptItem, pushToFront, tunnelEntranceOf, tunnelPartner } from './transport';
 import { rotateCW } from './types';
 import type {
+  BuildingConfig,
   BuildingEntity,
   BuildingKind,
   Direction,
@@ -48,13 +60,25 @@ import type {
   PlaceResult,
   RecipeId,
   ResearchId,
-  SaveSnapshotV3,
+  ResourceType,
+  SaveSnapshotV4,
   WorldState,
 } from './types';
 
 export interface CreateOptions {
   /** true(기본값)면 건설 비용·해금을 무시한다. 게임 UI의 새 맵은 false(진행 모드). */
   sandbox?: boolean;
+  /** 맵 크기(기본 64×64). 게임 UI는 64 또는 128을 사용한다. */
+  width?: number;
+  height?: number;
+}
+
+export type ExploreResult = { ok: true; x: number; y: number; tiles: number; cost: ItemStacks } | { ok: false; reason: string };
+
+export interface DepositInfo {
+  resource: ResourceType;
+  remaining: number;
+  capacity: number;
 }
 
 export interface PlaceCheckOptions {
@@ -69,16 +93,20 @@ export interface PlaceCheckOptions {
 export class SimulationEngine {
   private readonly transport: TransportSolver;
   readonly power: PowerSystem;
+  readonly signals: SignalSystem;
+  readonly drones: DroneSystem;
   /** 직전 step에서 완료된 연구(UI 알림용 파생 값, 세이브 미포함) */
   lastCompletedResearch: ResearchId | null = null;
 
   constructor(readonly world: WorldState) {
     this.transport = new TransportSolver(world);
-    this.power = new PowerSystem(world);
+    this.signals = new SignalSystem(world);
+    this.drones = new DroneSystem(world);
+    this.power = new PowerSystem(world, (port) => this.drones.portNeedsCharge(port));
   }
 
   static create(seed: number, options: CreateOptions = {}): SimulationEngine {
-    return new SimulationEngine(createWorld(seed, MAP_WIDTH, MAP_HEIGHT, options.sandbox ?? true));
+    return new SimulationEngine(createWorld(seed, options.width ?? MAP_WIDTH, options.height ?? MAP_HEIGHT, options.sandbox ?? true));
   }
 
   /** 스냅샷 객체로부터 복원(v1/v2는 자동 마이그레이션). 손상 데이터는 오류 메시지를 반환한다. */
@@ -97,10 +125,11 @@ export class SimulationEngine {
     return this.world.tick;
   }
 
-  /** 1틱 진행: 통계 회전 → 벨트 전진 → 이송 해석 → 전력 정산 → 생산 → 배출 → 연구 */
+  /** 1틱 진행: 통계 회전 → 신호 평가 → 벨트 전진 → 이송 해석 → 전력 정산 → 생산 → 배출 → 드론 → 연구 */
   step(): void {
     const w = this.world;
     rollStats(w);
+    this.signals.evaluate();
     this.transport.advance();
     this.transport.resolveAll();
     this.power.settle();
@@ -108,34 +137,22 @@ export class SimulationEngine {
     const list = w.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      switch (b.kind) {
-        case 'miner':
-          tickMiner(w, b);
-          updateIdle(b);
-          break;
-        case 'electric_miner':
-          tickMiner(w, b, BUILDINGS.electric_miner.speed * this.power.satisfactionOf(b));
-          updateIdle(b);
-          break;
-        case 'furnace':
-        case 'assembler':
-          tickMachine(b);
-          updateIdle(b);
-          break;
-        case 'electric_assembler':
-          tickMachine(b, BUILDINGS.electric_assembler.speed * this.power.satisfactionOf(b));
-          updateIdle(b);
-          break;
-        default:
-          break;
-      }
+      const k = b.kind;
+      if (k !== 'miner' && k !== 'electric_miner' && k !== 'furnace' && k !== 'assembler' && k !== 'electric_assembler') continue;
+      if (b.control !== 0 && isSignalOff(w, b)) b.active = false;
+      else if (k === 'miner') tickMiner(w, b);
+      else if (k === 'electric_miner') tickMiner(w, b, BUILDINGS.electric_miner.speed * this.power.satisfactionOf(b));
+      else if (k === 'electric_assembler') tickMachine(b, BUILDINGS.electric_assembler.speed * this.power.satisfactionOf(b));
+      else tickMachine(b);
+      updateIdle(b);
     }
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if (!isOutputKind(b.kind)) continue;
+      if (!isOutputKind(b.kind) || isSignalOff(w, b)) continue;
       const item = peekOutput(b);
       if (item !== null && pushToFront(w, b, item)) takeOutput(b, item);
     }
+    this.drones.step((b) => this.power.satisfactionOf(b));
     this.lastCompletedResearch = advanceResearch(w);
     w.tick += 1;
   }
@@ -158,9 +175,19 @@ export class SimulationEngine {
     return this.world.buildings.get(id) ?? null;
   }
 
+  /** 채굴 가능한 자원(없거나 고갈이면 null) */
   resourceAt(x: number, y: number): ItemId | null {
     if (!this.isInBounds(x, y)) return null;
-    return RESOURCE_BY_CODE[this.world.resources[y * this.world.width + x] ?? 0] ?? null;
+    return minableResourceAt(this.world, y * this.world.width + x);
+  }
+
+  /** 타일 매장 정보(자원 타일이 아니면 null, 고갈 타일은 remaining 0) */
+  depositAt(x: number, y: number): DepositInfo | null {
+    if (!this.isInBounds(x, y)) return null;
+    const idx = y * this.world.width + x;
+    const resource = RESOURCE_BY_CODE[this.world.resources[idx] ?? 0] ?? null;
+    if (!resource) return null;
+    return { resource, remaining: remainingAt(this.world, idx), capacity: this.world.depositCap[idx]! };
   }
 
   /**
@@ -209,6 +236,8 @@ export class SimulationEngine {
     w.buildingList.push(b);
     stampOccupancy(w, b, b.id);
     this.power.markDirty();
+    this.signals.markDirty();
+    if (kind === 'drone_port') this.drones.spawnFor(b);
     return { ok: true, id: b.id };
   }
 
@@ -223,6 +252,8 @@ export class SimulationEngine {
     if (idx >= 0) w.buildingList.splice(idx, 1);
     refund(w, buildCostOf(b.kind));
     this.power.markDirty();
+    this.signals.markDirty();
+    if (b.kind === 'drone_port') this.drones.removeFor(b.id);
     return true;
   }
 
@@ -271,11 +302,11 @@ export class SimulationEngine {
     return acceptItem(this.world, b, item, b.x - 1, b.y);
   }
 
-  /** 월드 내 건물이 보관 중인 아이템 총량(허브 납품분 제외) */
+  /** 월드 내 건물이 보관 중인 아이템 총량 + 드론 운반분(허브 납품분 제외) */
   countHeldItems(): number {
     let total = 0;
     for (const b of this.world.buildingList) total += heldItemCount(b);
-    return total;
+    return total + droneCargo(this.world);
   }
 
   /** 지하 벨트 입구/출구의 연결 상대(없으면 null) */
@@ -293,6 +324,110 @@ export class SimulationEngine {
   /** 직전 정산 기준 전체 전력 요약 */
   get powerStats(): Readonly<PowerStats> {
     return this.power.stats;
+  }
+
+  // ---- 신호 ----
+
+  hasWire(x: number, y: number): boolean {
+    return this.isInBounds(x, y) && this.world.wires[y * this.world.width + x] === 1;
+  }
+
+  isWireUnlocked(): boolean {
+    return this.world.sandbox || this.world.research.completed.includes(WIRE_UNLOCKED_BY);
+  }
+
+  canPlaceWire(x: number, y: number): PlaceResult {
+    if (!this.isWireUnlocked()) return { ok: false, reason: `연구 필요: ${RESEARCH[WIRE_UNLOCKED_BY].name}` };
+    if (!this.isInBounds(x, y)) return { ok: false, reason: '맵 범위를 벗어났습니다.' };
+    if (this.hasWire(x, y)) return { ok: false, reason: '이미 신호선이 있습니다.' };
+    const shortage = shortageOf(this.world, WIRE_COST);
+    if (shortage !== null) return { ok: false, reason: shortage };
+    return { ok: true, id: 0 };
+  }
+
+  /** 신호선 설치(점유 맵과 독립된 오버레이, 진행 모드에서 구리선 1 차감) */
+  placeWire(x: number, y: number): PlaceResult {
+    const check = this.canPlaceWire(x, y);
+    if (!check.ok) return check;
+    pay(this.world, WIRE_COST);
+    this.world.wires[y * this.world.width + x] = 1;
+    this.signals.markDirty();
+    return { ok: true, id: 0 };
+  }
+
+  /** 신호선 철거(비용 100% 환불) */
+  removeWire(x: number, y: number): boolean {
+    if (!this.hasWire(x, y)) return false;
+    this.world.wires[y * this.world.width + x] = 0;
+    refund(this.world, WIRE_COST);
+    this.signals.markDirty();
+    return true;
+  }
+
+  /** 직전 신호 평가 기준 타일 네트워크 값 */
+  signalAt(x: number, y: number): number {
+    return this.signals.valueAt(x, y);
+  }
+
+  /** 건물 설정의 현재값(설정 가능한 항목만) */
+  configOf(b: BuildingEntity): BuildingConfig {
+    const c: BuildingConfig = {};
+    if (b.kind === 'belt_sensor' || b.kind === 'requester_chest') c.filter = b.filter;
+    if (b.kind === 'logic_gate' || b.kind === 'requester_chest') c.amount = b.amount;
+    if (b.kind === 'logic_gate') c.gateOp = b.gateOp;
+    if (isControllable(b.kind)) c.control = b.control;
+    return c;
+  }
+
+  /**
+   * 건물 설정 변경(센서/요청 필터, 게이트 연산·상수, 요청 수량, 신호 제어).
+   * 건물 종류에 맞지 않거나 범위를 벗어난 값이 하나라도 있으면 아무것도 바꾸지 않고 false.
+   */
+  configure(x: number, y: number, patch: BuildingConfig): boolean {
+    const b = this.getBuildingAt(x, y);
+    if (!b) return false;
+    if (patch.filter !== undefined) {
+      if (b.kind !== 'belt_sensor' && b.kind !== 'requester_chest') return false;
+      if (patch.filter !== null && !isItemId(patch.filter)) return false;
+    }
+    if (patch.amount !== undefined) {
+      const max = b.kind === 'requester_chest' ? CHEST_CAPACITY : b.kind === 'logic_gate' ? GATE_CONST_MAX : -1;
+      if (max < 0 || !Number.isInteger(patch.amount) || patch.amount < 0 || patch.amount > max) return false;
+    }
+    if (patch.gateOp !== undefined && (b.kind !== 'logic_gate' || !isGateOp(patch.gateOp))) return false;
+    if (patch.control !== undefined) {
+      if (!isControllable(b.kind) || (patch.control !== 0 && patch.control !== 1 && patch.control !== 2)) return false;
+    }
+    if (patch.filter !== undefined) b.filter = patch.filter;
+    if (patch.amount !== undefined) b.amount = patch.amount;
+    if (patch.gateOp !== undefined) b.gateOp = patch.gateOp;
+    if (patch.control !== undefined) b.control = patch.control;
+    this.signals.markDirty();
+    return true;
+  }
+
+  // ---- 매장량 / 탐사 ----
+
+  explorationCost(resource: ResourceType): ItemStacks {
+    return explorationCost(this.world, resource);
+  }
+
+  /**
+   * 신규 자원 패치 탐사. 비용(해당 자원 고갈 시 무료)을 차감하고 결정론적 위치에 패치를 찍는다.
+   * 실행 취소 대상이 아니다(연구와 동일).
+   */
+  explore(resource: ResourceType): ExploreResult {
+    if (RESOURCE_BY_CODE.indexOf(resource) <= 0) return { ok: false, reason: '알 수 없는 자원입니다.' };
+    const w = this.world;
+    const cost = explorationCost(w, resource);
+    const shortage = shortageOf(w, cost);
+    if (shortage !== null) return { ok: false, reason: shortage };
+    const plan = planExploration(w, resource);
+    if (!plan) return { ok: false, reason: '탐사할 빈 땅이 없습니다.' };
+    pay(w, cost);
+    const tiles = stampExploration(w, plan, w.explorations.length);
+    w.explorations.push(plan);
+    return { ok: true, x: plan.x, y: plan.y, tiles, cost };
   }
 
   // ---- 경제 / 연구 ----
@@ -355,7 +490,7 @@ export class SimulationEngine {
     return bottleneckStatus(this.world, b, this.power.satisfactionOf(b));
   }
 
-  serialize(): SaveSnapshotV3 {
+  serialize(): SaveSnapshotV4 {
     return serializeWorld(this.world);
   }
 }

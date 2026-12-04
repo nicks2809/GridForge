@@ -12,13 +12,14 @@ import {
   MINER_INTERVAL,
   MINER_OUTPUT_CAP,
   RECIPES,
-  RESOURCE_BY_CODE,
   STATS_BUCKET_COUNT,
   STATS_BUCKET_TICKS,
   STATS_HISTORY_COUNT,
   STATS_HISTORY_TICKS,
 } from './registry';
 import type { RecipeSpec } from './registry';
+import { minableResourceAt, recordMining } from './deposits';
+import { isSignalOff } from './signals';
 import type { BuildingEntity, ItemId, ItemStacks, WorldState } from './types';
 
 function count(stacks: ItemStacks, id: ItemId): number {
@@ -173,6 +174,7 @@ function canStart(b: BuildingEntity, recipe: RecipeSpec): boolean {
  * 전력 소비 설비만 호출한다.
  */
 export function wantsToWork(world: WorldState, b: BuildingEntity): boolean {
+  if (isSignalOff(world, b)) return false;
   if (b.kind === 'electric_miner') {
     return resourceUnder(world, b) !== null && stackTotal(b.output) < MINER_OUTPUT_CAP;
   }
@@ -222,11 +224,11 @@ export function tickMachine(b: BuildingEntity, speed = 1): void {
 }
 
 function resourceUnder(world: WorldState, b: BuildingEntity): ItemId | null {
-  return RESOURCE_BY_CODE[world.resources[b.y * world.width + b.x] ?? 0] ?? null;
+  return minableResourceAt(world, b.y * world.width + b.x);
 }
 
 /**
- * 채굴기 1틱 진행(하부 자원 타일 채굴, 무한 매장량).
+ * 채굴기 1틱 진행(하부 자원 타일 채굴, 유한 매장량 — 샌드박스는 무한).
  * @param speed 이번 틱 진행 배율(전기 채굴기 = 기본 속도 × 전력 만족도)
  */
 export function tickMiner(world: WorldState, b: BuildingEntity, speed = 1): void {
@@ -244,6 +246,7 @@ export function tickMiner(world: WorldState, b: BuildingEntity, speed = 1): void
   if (b.cooldown >= MINER_INTERVAL) {
     b.cooldown = 0;
     add(b.output, resource, 1);
+    recordMining(world, b.y * world.width + b.x);
   }
 }
 
@@ -278,10 +281,11 @@ export const MachineStatus = {
   NO_FUEL: 4,
   NO_RECIPE: 5,
   NO_RESOURCE: 6,
+  DISABLED: 7,
 } as const;
 export type MachineStatusCode = (typeof MachineStatus)[keyof typeof MachineStatus];
 
-export const MACHINE_STATUS_LABELS: readonly string[] = ['가동 중', '출력 막힘', '입력 부족', '전력 없음', '연료 없음', '레시피 없음', '자원 없음'];
+export const MACHINE_STATUS_LABELS: readonly string[] = ['가동 중', '출력 막힘', '입력 부족', '전력 없음', '연료 없음', '레시피 없음', '자원 없음(고갈)', '신호 정지'];
 
 /**
  * 채굴기/생산 설비가 대기 중인 사유(가동 중이거나 대상이 아니면 WORKING).
@@ -290,12 +294,14 @@ export const MACHINE_STATUS_LABELS: readonly string[] = ['가동 중', '출력 �
 export function machineStatus(world: WorldState, b: BuildingEntity, satisfaction: number): MachineStatusCode {
   if (b.active) return MachineStatus.WORKING;
   if (b.kind === 'miner' || b.kind === 'electric_miner') {
+    if (isSignalOff(world, b)) return MachineStatus.DISABLED;
     if (resourceUnder(world, b) === null) return MachineStatus.NO_RESOURCE;
     if (stackTotal(b.output) >= MINER_OUTPUT_CAP) return MachineStatus.OUTPUT_BLOCKED;
     if (b.kind === 'electric_miner' && satisfaction <= 0) return MachineStatus.NO_POWER;
     return MachineStatus.WORKING;
   }
   if (b.kind !== 'furnace' && b.kind !== 'assembler' && b.kind !== 'electric_assembler') return MachineStatus.WORKING;
+  if (isSignalOff(world, b)) return MachineStatus.DISABLED;
   const recipe = recipeOf(b);
   if (!recipe) return b.kind === 'furnace' ? MachineStatus.INPUT_STARVED : MachineStatus.NO_RECIPE;
   if (b.progress === 0) {

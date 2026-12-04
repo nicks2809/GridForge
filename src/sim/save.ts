@@ -1,12 +1,19 @@
 import {
   BUILDINGS,
+  CHEST_CAPACITY,
+  DRONE_CAPACITY,
+  DRONE_ENERGY_MAX,
+  GATE_CONST_MAX,
   ITEM_IDS,
   RECIPES,
   RESEARCH,
   RESEARCH_IDS,
+  RESOURCE_BY_CODE,
   STATS_BUCKET_COUNT,
   STATS_HISTORY_COUNT,
   isBuildingKind,
+  isControllable,
+  isGateOp,
   isItemId,
   isMachineKind,
   isMinerKind,
@@ -16,11 +23,26 @@ import {
 } from './registry';
 import { createEmptyStats, generateResources, stampOccupancy } from './worldGen';
 import { createResearchState } from './research';
+import { computeDepositCaps, stampExploration } from './deposits';
 import { isDirection } from './types';
-import type { BuildingEntity, HubStats, ItemId, ItemStacks, ResearchId, ResearchState, SaveSnapshotV3, WorldState } from './types';
+import type {
+  BuildingEntity,
+  DronePhase,
+  DroneState,
+  Exploration,
+  HubStats,
+  ItemId,
+  ItemStacks,
+  ResearchId,
+  ResearchState,
+  ResourceType,
+  SaveSnapshotV4,
+  WorldState,
+} from './types';
 
-export const SAVE_SCHEMA_VERSION = 3;
+export const SAVE_SCHEMA_VERSION = 4;
 const MAX_MAP_SIZE = 256;
+const MAX_EXPLORATIONS = 1000;
 
 export type LoadResult = { ok: true; world: WorldState } | { ok: false; error: string };
 
@@ -51,6 +73,11 @@ function cloneBuilding(b: BuildingEntity): BuildingEntity {
     active: b.active,
     inputCursor: b.inputCursor,
     idleTicks: b.idleTicks,
+    filter: b.filter,
+    amount: b.amount,
+    gateOp: b.gateOp,
+    control: b.control,
+    signal: b.signal,
   };
 }
 
@@ -78,10 +105,18 @@ function cloneResearch(r: ResearchState): ResearchState {
   return { active: r.active, progress, completed: r.completed.slice() };
 }
 
-/** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드로 재생성, 전력망은 파생 상태). */
-export function serializeWorld(world: WorldState): SaveSnapshotV3 {
+/** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드 + 탐사 기록으로 재생성, 전력망·신호망은 파생 상태). */
+export function serializeWorld(world: WorldState): SaveSnapshotV4 {
+  const wires: number[] = [];
+  const mined: Array<[number, number]> = [];
+  const n = world.width * world.height;
+  for (let i = 0; i < n; i++) {
+    if (world.wires[i] === 1) wires.push(i);
+    const m = world.mined[i]!;
+    if (m > 0) mined.push([i, m]);
+  }
   return {
-    schemaVersion: 3,
+    schemaVersion: 4,
     seed: world.seed,
     width: world.width,
     height: world.height,
@@ -93,6 +128,11 @@ export function serializeWorld(world: WorldState): SaveSnapshotV3 {
     inventory: cloneInventory(world.inventory),
     sandbox: world.sandbox,
     research: cloneResearch(world.research),
+    wires,
+    drones: world.drones.map((d) => ({ ...d })),
+    nextDroneId: world.nextDroneId,
+    mined,
+    explorations: world.explorations.map((e) => ({ ...e })),
   };
 }
 
@@ -159,6 +199,19 @@ export function migrateV2toV3(data: Record<string, unknown>): Record<string, unk
   return { ...data, schemaVersion: 3, buildings, stats, inventory, sandbox: true, research };
 }
 
+/**
+ * v3 → v4 마이그레이션(순수 함수, 입력 비변경).
+ * - 모든 건물에 신호·드론 설정 기본값 추가(filter = null, amount = 0, gateOp = 'and', control = 0, signal = 0)
+ * - 신호선·드론·채굴량·탐사 기록 없음(v3 시절 채굴은 무한 매장량이었으므로 전 타일 미채굴으로 시작)
+ * 구조 검증은 하지 않는다(후속 v4 검증이 담당).
+ */
+export function migrateV3toV4(data: Record<string, unknown>): Record<string, unknown> {
+  const buildings = Array.isArray(data.buildings)
+    ? data.buildings.map((b) => (isRecord(b) ? { ...b, filter: null, amount: 0, gateOp: 'and', control: 0, signal: 0 } : b))
+    : data.buildings;
+  return { ...data, schemaVersion: 4, buildings, wires: [], drones: [], nextDroneId: 1, mined: [], explorations: [] };
+}
+
 function parseStacks(v: unknown, path: string): ItemStacks | string {
   if (!isRecord(v)) return `${path}: 객체가 아닙니다.`;
   const out: ItemStacks = {};
@@ -193,6 +246,15 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
   if (typeof v.active !== 'boolean') return `${p}.active가 유효하지 않습니다.`;
   if (!isDirection(v.inputCursor)) return `${p}.inputCursor가 유효하지 않습니다.`;
   if (!isNonNegInt(v.idleTicks)) return `${p}.idleTicks가 유효하지 않습니다.`;
+  if (v.filter !== null && !isItemId(v.filter)) return `${p}.filter가 유효하지 않습니다.`;
+  if (v.filter !== null && v.kind !== 'belt_sensor' && v.kind !== 'requester_chest') return `${p}.filter를 가질 수 없는 건물입니다.`;
+  const amountMax = v.kind === 'requester_chest' ? CHEST_CAPACITY : GATE_CONST_MAX;
+  if (!isNonNegInt(v.amount) || v.amount > amountMax) return `${p}.amount가 유효하지 않습니다.`;
+  if (!isGateOp(v.gateOp)) return `${p}.gateOp가 유효하지 않습니다.`;
+  if (v.control !== 0 && v.control !== 1 && v.control !== 2) return `${p}.control이 유효하지 않습니다.`;
+  if (v.control !== 0 && !isControllable(v.kind)) return `${p}.control을 설정할 수 없는 건물입니다.`;
+  if (v.signal !== 0 && v.signal !== 1) return `${p}.signal이 유효하지 않습니다.`;
+  if (v.signal !== 0 && v.kind !== 'logic_gate') return `${p}.signal은 조건 게이트만 가질 수 있습니다.`;
   return {
     id: v.id,
     kind: v.kind,
@@ -210,6 +272,11 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
     active: v.active,
     inputCursor: v.inputCursor,
     idleTicks: v.idleTicks,
+    filter: v.filter,
+    amount: v.amount,
+    gateOp: v.gateOp,
+    control: v.control,
+    signal: v.signal,
   };
 }
 
@@ -289,7 +356,7 @@ function parseResearch(v: unknown): ResearchState | string {
 }
 
 /**
- * 손상 방어 역직렬화. v1 → v2 → v3 순으로 마이그레이션 후 v3 규칙으로 검증한다.
+ * 손상 방어 역직렬화. v1 → v2 → v3 → v4 순으로 마이그레이션 후 v4 규칙으로 검증한다.
  * 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성, 채굴기 자원 위치, 재고·연구 상태를 검증하며
  * 실패 시 예외 대신 오류 메시지를 반환한다.
  */
@@ -299,6 +366,7 @@ export function deserializeWorld(raw: unknown): LoadResult {
   let data = raw;
   if (data.schemaVersion === 1) data = migrateV1toV2(data);
   if (data.schemaVersion === 2) data = migrateV2toV3(data);
+  if (data.schemaVersion === 3) data = migrateV3toV4(data);
   if (data.schemaVersion !== SAVE_SCHEMA_VERSION) return fail(`지원하지 않는 schemaVersion: ${String(raw.schemaVersion)}`);
   if (!isNonNegInt(data.seed) || data.seed > 0xffffffff) return fail('seed가 유효하지 않습니다.');
   const { width, height } = data;
@@ -316,14 +384,50 @@ export function deserializeWorld(raw: unknown): LoadResult {
   if (typeof data.sandbox !== 'boolean') return fail('sandbox가 유효하지 않습니다.');
   const research = parseResearch(data.research);
   if (typeof research === 'string') return fail(research);
+  if (!isNonNegInt(data.nextDroneId) || data.nextDroneId < 1) return fail('nextDroneId가 유효하지 않습니다.');
+
+  const tiles = width * height;
+  const resources = generateResources(data.seed, width, height);
+  const mined = new Int32Array(tiles);
+  const explorations: Exploration[] = [];
+  const tmp = { seed: data.seed, width, height, resources, mined, occupancy: new Int32Array(tiles) } as unknown as WorldState;
+  if (!Array.isArray(data.explorations) || data.explorations.length > MAX_EXPLORATIONS) return fail('explorations가 유효하지 않습니다.');
+  for (let i = 0; i < data.explorations.length; i++) {
+    const e = parseExploration(data.explorations[i], width, height);
+    if (typeof e === 'string') return fail(`explorations[${i}]: ${e}`);
+    stampExploration(tmp, e, i);
+    explorations.push(e);
+  }
+  const depositCap = computeDepositCaps(data.seed, width, height);
+  if (!Array.isArray(data.mined)) return fail('mined가 배열이 아닙니다.');
+  let prevIdx = -1;
+  for (let i = 0; i < data.mined.length; i++) {
+    const m = data.mined[i] as unknown;
+    if (!Array.isArray(m) || m.length !== 2) return fail(`mined[${i}] 형식 오류`);
+    const [idx, n] = m as unknown[];
+    if (!isNonNegInt(idx) || idx >= tiles || idx <= prevIdx) return fail(`mined[${i}] 타일 인덱스가 유효하지 않습니다.`);
+    if (resources[idx] === 0) return fail(`mined[${i}] 자원이 없는 타일입니다.`);
+    if (!isNonNegInt(n) || n === 0 || n > depositCap[idx]!) return fail(`mined[${i}] 채굴량이 용량 범위를 벗어났습니다.`);
+    mined[idx] = n;
+    prevIdx = idx;
+  }
+  const wires = new Uint8Array(tiles);
+  if (!Array.isArray(data.wires)) return fail('wires가 배열이 아닙니다.');
+  prevIdx = -1;
+  for (let i = 0; i < data.wires.length; i++) {
+    const idx = data.wires[i] as unknown;
+    if (!isNonNegInt(idx) || idx >= tiles || idx <= prevIdx) return fail(`wires[${i}]가 유효하지 않습니다.`);
+    wires[idx] = 1;
+    prevIdx = idx;
+  }
 
   const world: WorldState = {
     seed: data.seed,
     width,
     height,
     tick: data.tick,
-    resources: generateResources(data.seed, width, height),
-    occupancy: new Int32Array(width * height),
+    resources,
+    occupancy: new Int32Array(tiles),
     buildings: new Map(),
     buildingList: [],
     nextId: data.nextId,
@@ -332,6 +436,13 @@ export function deserializeWorld(raw: unknown): LoadResult {
     inventory,
     sandbox: data.sandbox,
     research,
+    wires,
+    drones: [],
+    nextDroneId: data.nextDroneId,
+    mined,
+    explorations,
+    depositCap,
+    signalOff: new Uint8Array(tiles),
   };
 
   let hubCount = 0;
@@ -358,7 +469,65 @@ export function deserializeWorld(raw: unknown): LoadResult {
   }
   if (hubCount !== 1) return fail('허브가 정확히 1개 존재해야 합니다.');
   world.buildingList.sort((a, b) => a.id - b.id);
+
+  if (!Array.isArray(data.drones)) return fail('drones가 배열이 아닙니다.');
+  let prevDrone = 0;
+  for (let i = 0; i < data.drones.length; i++) {
+    const d = parseDrone(data.drones[i], world);
+    if (typeof d === 'string') return fail(`drones[${i}]: ${d}`);
+    if (d.id <= prevDrone) return fail(`drones[${i}].id가 오름차순이 아니거나 중복되었습니다.`);
+    if (d.id >= world.nextDroneId) return fail(`drones[${i}].id가 nextDroneId 이상입니다.`);
+    prevDrone = d.id;
+    world.drones.push(d);
+  }
   return { ok: true, world };
+}
+
+function isResourceType(v: unknown): v is ResourceType {
+  return typeof v === 'string' && v !== '' && RESOURCE_BY_CODE.includes(v as ResourceType);
+}
+
+function parseExploration(v: unknown, width: number, height: number): Exploration | string {
+  if (!isRecord(v)) return '객체가 아닙니다.';
+  if (!isResourceType(v.resource)) return 'resource가 유효하지 않습니다.';
+  if (!isNonNegInt(v.x) || !isNonNegInt(v.y) || v.x >= width || v.y >= height) return '좌표가 유효하지 않습니다.';
+  if (typeof v.radius !== 'number' || !Number.isFinite(v.radius) || v.radius < 1 || v.radius > 8) return 'radius가 유효하지 않습니다.';
+  return { resource: v.resource, x: v.x, y: v.y, radius: v.radius };
+}
+
+function isCoordIn(v: unknown, max: number): v is number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max;
+}
+
+/** 드론 검증: 소속 포트 존재, 좌표·에너지 범위, 단계별 화물 일관성(대상 상자는 철거되었을 수 있어 id 범위만 검사) */
+function parseDrone(v: unknown, world: WorldState): DroneState | string {
+  if (!isRecord(v)) return '객체가 아닙니다.';
+  if (!isNonNegInt(v.id) || v.id === 0) return 'id가 유효하지 않습니다.';
+  if (!isNonNegInt(v.port) || world.buildings.get(v.port)?.kind !== 'drone_port') return '소속 드론 포트가 없습니다.';
+  for (const k of ['x', 'px'] as const) if (!isCoordIn(v[k], world.width)) return `${k}가 유효하지 않습니다.`;
+  for (const k of ['y', 'py'] as const) if (!isCoordIn(v[k], world.height)) return `${k}가 유효하지 않습니다.`;
+  if (v.phase !== 0 && v.phase !== 1 && v.phase !== 2 && v.phase !== 3) return 'phase가 유효하지 않습니다.';
+  if (!isNonNegInt(v.src) || !isNonNegInt(v.dst) || v.src >= world.nextId || v.dst >= world.nextId) return 'src/dst가 유효하지 않습니다.';
+  if (v.item !== null && !isItemId(v.item)) return 'item이 유효하지 않습니다.';
+  if (!isNonNegInt(v.count) || v.count > DRONE_CAPACITY) return 'count가 유효하지 않습니다.';
+  if (!isCoordIn(v.energy, DRONE_ENERGY_MAX)) return 'energy가 유효하지 않습니다.';
+  const phase = v.phase as DronePhase;
+  const busy = phase === 1 || phase === 2;
+  if (busy !== (v.item !== null) || busy !== (v.count > 0) || busy !== (v.src > 0 && v.dst > 0)) return '단계와 화물 상태가 일치하지 않습니다.';
+  return {
+    id: v.id,
+    port: v.port,
+    x: v.x as number,
+    y: v.y as number,
+    px: v.px as number,
+    py: v.py as number,
+    phase,
+    src: v.src,
+    dst: v.dst,
+    item: v.item as ItemId | null,
+    count: v.count,
+    energy: v.energy,
+  };
 }
 
 /** JSON 문자열 파싱 + 역직렬화 */

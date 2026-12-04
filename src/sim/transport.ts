@@ -1,5 +1,6 @@
 import { chestAccept, generatorAccept, hubAccept, machineAccept, peekOutput } from './production';
-import { BELT_SPEED, TUNNEL_MAX_GAP, isMachineKind, isOutputKind, isTransportKind } from './registry';
+import { BELT_SPEED, TUNNEL_MAX_GAP, isBeltLike, isMachineKind, isOutputKind, isTransportKind } from './registry';
+import { isSignalOff } from './signals';
 import { DX, DY, rotateCCW, rotateCW } from './types';
 import type { BuildingEntity, Direction, ItemId, WorldState } from './types';
 
@@ -20,12 +21,13 @@ export class TransportSolver {
 
   constructor(private readonly world: WorldState) {}
 
-  /** 1단계: 운송 노드 진행도 증가 */
+  /** 1단계: 운송 노드 진행도 증가(신호로 정지된 노드는 제외) */
   advance(): void {
-    const list = this.world.buildingList;
+    const w = this.world;
+    const list = w.buildingList;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
-      if (b.item !== null && b.progress < 1 && isTransportKind(b.kind)) {
+      if (b.item !== null && b.progress < 1 && isTransportKind(b.kind) && !isSignalOff(w, b)) {
         b.progress = Math.min(1, b.progress + BELT_SPEED);
       }
     }
@@ -45,7 +47,7 @@ export class TransportSolver {
   }
 
   private resolve(b: BuildingEntity): void {
-    if (b.item === null || b.progress < 1) {
+    if (b.item === null || b.progress < 1 || isSignalOff(this.world, b)) {
       this.marks.set(b.id, DONE);
       return;
     }
@@ -111,7 +113,7 @@ export class TransportSolver {
     for (let i = start; i < this.stack.length; i++) {
       const cur = this.stack[i]!;
       const next = i + 1 < this.stack.length ? this.stack[i + 1]! : target;
-      if (cur.kind !== 'belt' || next.kind !== 'belt' || cur.item === null) return false;
+      if (!isBeltLike(cur.kind) || !isBeltLike(next.kind) || cur.item === null) return false;
       if (!beltAcceptsFrom(next, cur.x, cur.y)) return false;
     }
     const last = this.stack[this.stack.length - 1]!;
@@ -198,8 +200,9 @@ function outputsInto(n: BuildingEntity, target: BuildingEntity): boolean {
  * - 운송 단계(marks 존재): 아직 해석되지 않은 준비된 운송 노드 + 출력 버퍼 보유 설비
  * - 배출 단계(marks = null): 출력 버퍼 보유 설비만
  */
-function isReadyFeeder(n: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
+function isReadyFeeder(world: WorldState, n: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
   if (!outputsInto(n, target)) return false;
+  if (isSignalOff(world, n)) return false; // 정지된 공급원은 이번 틱 이송하지 않으므로 양보 대상 아님
   if (isTransportKind(n.kind)) {
     if (marks === null || marks.has(n.id)) return false;
     return n.item !== null && n.progress >= 1;
@@ -212,7 +215,7 @@ function isReadyFeeder(n: BuildingEntity, target: BuildingEntity, marks: Map<num
  * src보다 앞선 순번의 준비된 공급원이 있으면 양보(false)한다.
  */
 function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
-  if ((target.kind !== 'belt' && target.kind !== 'tunnel_in') || target.item !== null) return true;
+  if ((!isBeltLike(target.kind) && target.kind !== 'tunnel_in') || target.item !== null) return true;
   const srcSide = sideOf(target, src.x, src.y);
   if (srcSide < 0) return true;
   for (let k = 0; k < 4; k++) {
@@ -220,7 +223,7 @@ function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity,
     if (side === target.dir) continue;
     if (side === srcSide) return true;
     const n = buildingAt(world, target.x + DX[side]!, target.y + DY[side]!);
-    if (n && n !== src && isReadyFeeder(n, target, marks)) return false;
+    if (n && n !== src && isReadyFeeder(world, n, target, marks)) return false;
   }
   return true;
 }
@@ -244,6 +247,7 @@ export function acceptItem(
 ): boolean {
   switch (target.kind) {
     case 'belt':
+    case 'belt_sensor':
     case 'tunnel_in':
       if (target.item !== null || !beltAcceptsFrom(target, fromX, fromY)) return false;
       target.item = item;
@@ -266,12 +270,16 @@ export function acceptItem(
     case 'hub':
       return hubAccept(world, item);
     case 'chest':
+    case 'provider_chest':
       return chestAccept(target, item);
     case 'generator':
       return generatorAccept(target, item);
     case 'miner':
     case 'electric_miner':
     case 'pole':
+    case 'requester_chest':
+    case 'logic_gate':
+    case 'drone_port':
       return false;
     default:
       return isMachineKind(target.kind) ? machineAccept(target, item) : false;

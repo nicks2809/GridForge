@@ -167,4 +167,46 @@ describe('CommandHistory (실행 취소/다시 실행)', () => {
     expect(e.getBuildingAt(11, 10)).toBeNull();
     expect(e.getBuildingAt(2, 2)?.kind).toBe('assembler');
   });
+
+  it('신호선 드래그(배치 묶음)는 한 번에 취소·다시 실행되고 비용이 환불·재차감된다', () => {
+    const e = SimulationEngine.create(31, { sandbox: false });
+    e.world.research.completed.push('electronics', 'circuit_network');
+    e.world.inventory.copper_cable = 10;
+    const h = new CommandHistory(e);
+    h.beginBatch('신호선');
+    for (let x = 3; x < 8; x++) expect(h.placeWire(x, 4).ok).toBe(true);
+    h.endBatch();
+    expect(e.inventory.copper_cable).toBe(5);
+    expect(h.undo().ok).toBe(true);
+    expect([3, 4, 5, 6, 7].some((x) => e.hasWire(x, 4))).toBe(false);
+    expect(e.inventory.copper_cable).toBe(10);
+    expect(h.redo().ok).toBe(true);
+    expect([3, 4, 5, 6, 7].every((x) => e.hasWire(x, 4))).toBe(true);
+    expect(h.removeWire(5, 4)).toBe(true);
+    expect(h.undo().ok).toBe(true);
+    expect(e.hasWire(5, 4)).toBe(true);
+  });
+
+  it('설정 변경은 취소·다시 실행되고, 철거 취소는 설정을 복원한다', () => {
+    const e = SimulationEngine.create(32);
+    const h = new CommandHistory(e);
+    h.place('logic_gate', 4, 4, 0);
+    h.place('belt', 5, 4, 1);
+    expect(h.configure(4, 4, { gateOp: 'eq', amount: 7 })).toBe(true);
+    expect(h.configure(5, 4, { control: 2 })).toBe(true);
+    expect(h.undo().ok).toBe(true);
+    expect(e.getBuildingAt(5, 4)!.control).toBe(0);
+    expect(h.undo().ok).toBe(true);
+    expect(e.getBuildingAt(4, 4)!.gateOp).toBe('gt');
+    expect(h.redo().ok && h.redo().ok).toBe(true);
+    expect(e.getBuildingAt(4, 4)!.amount).toBe(7);
+    expect(h.remove(4, 4)).toBe(true);
+    expect(h.undo().ok).toBe(true);
+    const g = e.getBuildingAt(4, 4)!;
+    expect([g.kind, g.gateOp, g.amount]).toEqual(['logic_gate', 'eq', 7]);
+    // 변화 없는 설정은 기록하지 않는다
+    const before = h.undoLabel;
+    expect(h.configure(4, 4, { amount: 7 })).toBe(true);
+    expect(h.undoLabel).toBe(before);
+  });
 });

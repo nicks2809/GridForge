@@ -1,4 +1,4 @@
-import type { BuildingKind, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResearchId, ResourceType } from './types';
+import type { BuildingKind, GateOp, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResearchId, ResourceType } from './types';
 
 /** 고정 시뮬레이션 틱 속도 */
 export const TPS = 20;
@@ -42,6 +42,39 @@ export const POLE_SUPPLY_RADIUS = 2;
 export const GENERATOR_TICKS_PER_COAL = 160;
 /** 발전기 석탄 버퍼 상한 */
 export const GENERATOR_FUEL_CAP = 5;
+
+/** 조건 게이트 비교 상수 상한 */
+export const GATE_CONST_MAX = 9999;
+/** 신호선 1칸 건설 비용 */
+export const WIRE_COST: Readonly<ItemStacks> = { copper_cable: 1 };
+/** 신호선을 해금하는 연구 */
+export const WIRE_UNLOCKED_BY: ResearchId = 'circuit_network';
+
+/** 드론 포트 1기당 드론 수(배치 시 생성, 철거 시 소멸) */
+export const DRONES_PER_PORT = 2;
+/** 드론 비행 속도(타일/틱) */
+export const DRONE_SPEED = 0.25;
+/** 에너지 0인 드론의 저속 비행 속도(고립 방지) */
+export const DRONE_SLOW_SPEED = 0.05;
+/** 드론 1회 운반 상한 */
+export const DRONE_CAPACITY = 4;
+/** 드론 최대 에너지(비행 1틱 = 1 소모) */
+export const DRONE_ENERGY_MAX = 600;
+/** 작업 배정 최소 에너지 */
+export const DRONE_LAUNCH_ENERGY = 300;
+/** 포트 충전 속도(틱당, × 전력 만족도) */
+export const DRONE_CHARGE_RATE = 4;
+/** 드론 포트 서비스 반경(Chebyshev): 공급·요청 상자 모두 반경 내여야 배정 */
+export const DRONE_PORT_RANGE = 12;
+/** 드론 작업 배정 주기(틱) */
+export const DRONE_ASSIGN_INTERVAL = 10;
+
+/** 타일 매장 용량 범위(시드·좌표 해시). 채굴기 1기 기준 약 25~50분 */
+export const DEPOSIT_MIN = 1500;
+export const DEPOSIT_MAX = 3000;
+/** 탐사 비용 = 기본 + 회차 × 증가분(철판) */
+export const EXPLORE_BASE_COST = 20;
+export const EXPLORE_COST_STEP = 10;
 
 export interface ItemSpec {
   id: ItemId;
@@ -312,6 +345,71 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     powerSupply: 12,
     speed: 1,
   },
+  belt_sensor: {
+    kind: 'belt_sensor',
+    name: '벨트 센서',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '벨트처럼 운송하며, 필터와 일치하는 아이템을 실고 있으면 자기 칸 신호선에 1을 출력합니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  logic_gate: {
+    kind: 'logic_gate',
+    name: '조건 게이트',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '좌측(A)·우측(B) 신호선 값을 연산(AND/OR/NOT/비교)해 정면 신호선에 0/1을 출력합니다(1틱 지연).',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  drone_port: {
+    kind: 'drone_port',
+    name: '드론 포트',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: false,
+    description: `드론 ${DRONES_PER_PORT}기를 운용합니다. 반경 ${DRONE_PORT_RANGE}칸 내 공급 상자 → 요청 상자 운반, 충전 중 전력 5 소비.`,
+    powerDemand: 5,
+    powerSupply: 0,
+    speed: 1,
+  },
+  provider_chest: {
+    kind: 'provider_chest',
+    name: '공급 상자',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: false,
+    description: `모든 면에서 최대 ${CHEST_CAPACITY}개를 받아 드론에 제공합니다(벨트로 배출하지 않음).`,
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  requester_chest: {
+    kind: 'requester_chest',
+    name: '요청 상자',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '지정 아이템을 요청 수량까지 드론으로 받아 정면으로 내보냅니다(벨트 입력 불가).',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
   pole: {
     kind: 'pole',
     name: '전신주',
@@ -354,12 +452,41 @@ export function isMinerKind(kind: BuildingKind): boolean {
 
 /** 운송 노드(아이템 1개를 진행도와 함께 운반) */
 export function isTransportKind(kind: BuildingKind): boolean {
-  return kind === 'belt' || kind === 'splitter' || kind === 'tunnel_in' || kind === 'tunnel_out';
+  return kind === 'belt' || kind === 'belt_sensor' || kind === 'splitter' || kind === 'tunnel_in' || kind === 'tunnel_out';
+}
+
+/** 벨트와 동일한 입출력 규칙을 따르는 운송 노드(벨트·벨트 센서) */
+export function isBeltLike(kind: BuildingKind): boolean {
+  return kind === 'belt' || kind === 'belt_sensor';
 }
 
 /** 출력 버퍼에서 정면으로 배출하는 건물 */
 export function isOutputKind(kind: BuildingKind): boolean {
-  return isMinerKind(kind) || isMachineKind(kind) || kind === 'chest';
+  return isMinerKind(kind) || isMachineKind(kind) || kind === 'chest' || kind === 'requester_chest';
+}
+
+/** 저장형 상자(보관 상한 CHEST_CAPACITY, output 버퍼 사용) */
+export function isChestKind(kind: BuildingKind): boolean {
+  return kind === 'chest' || kind === 'provider_chest' || kind === 'requester_chest';
+}
+
+/** 신호 on/off 제어를 지원하는 건물 */
+export function isControllable(kind: BuildingKind): boolean {
+  return isTransportKind(kind) || isMinerKind(kind) || isMachineKind(kind) || kind === 'chest' || kind === 'requester_chest';
+}
+
+export const GATE_OPS: readonly GateOp[] = ['and', 'or', 'not', 'gt', 'lt', 'eq'];
+export const GATE_OP_LABELS: Readonly<Record<GateOp, string>> = {
+  and: 'A AND B',
+  or: 'A OR B',
+  not: 'NOT A',
+  gt: 'A > K',
+  lt: 'A < K',
+  eq: 'A = K',
+};
+
+export function isGateOp(v: unknown): v is GateOp {
+  return typeof v === 'string' && (GATE_OPS as readonly string[]).includes(v);
 }
 
 /** 전력을 소비하는 건물 */
@@ -381,6 +508,11 @@ export const BUILDABLE_KINDS: readonly BuildingKind[] = [
   'electric_assembler',
   'generator',
   'pole',
+  'belt_sensor',
+  'logic_gate',
+  'drone_port',
+  'provider_chest',
+  'requester_chest',
 ];
 
 /** 건설 비용(진행 모드에서 허브 재고 차감, 철거 시 100% 환불) */
@@ -398,6 +530,11 @@ export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
   electric_assembler: { iron_plate: 8, gear: 4, circuit: 4 },
   generator: { iron_plate: 12, gear: 6 },
   pole: { iron_plate: 2, copper_cable: 2 },
+  belt_sensor: { iron_plate: 2, circuit: 1 },
+  logic_gate: { iron_plate: 2, copper_cable: 2, circuit: 2 },
+  drone_port: { iron_plate: 20, gear: 10, circuit: 10 },
+  provider_chest: { iron_plate: 6, circuit: 1 },
+  requester_chest: { iron_plate: 6, circuit: 2 },
   hub: {},
 };
 
@@ -421,7 +558,8 @@ export interface ResearchSpec {
   unlocksRecipes: readonly RecipeId[];
 }
 
-export const RESEARCH_IDS: readonly ResearchId[] = ['logistics', 'electronics', 'electricity', 'automation'];
+/** 위상 정렬 순서(선행 연구가 항상 앞) */
+export const RESEARCH_IDS: readonly ResearchId[] = ['logistics', 'electronics', 'electricity', 'automation', 'circuit_network', 'robotics'];
 
 export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
   logistics: {
@@ -458,6 +596,24 @@ export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
     cost: { circuit: 20, gear: 20 },
     requires: ['electricity'],
     unlocksBuildings: ['electric_miner', 'electric_assembler'],
+    unlocksRecipes: [],
+  },
+  circuit_network: {
+    id: 'circuit_network',
+    name: '회로망',
+    description: '신호선·벨트 센서·조건 게이트를 해금합니다(벨트/설비 on/off 제어).',
+    cost: { iron_plate: 30, gear: 10, circuit: 25 },
+    requires: ['electronics'],
+    unlocksBuildings: ['belt_sensor', 'logic_gate'],
+    unlocksRecipes: [],
+  },
+  robotics: {
+    id: 'robotics',
+    name: '로보틱스',
+    description: '드론 포트와 공급/요청 상자(물류 드론)를 해금합니다.',
+    cost: { iron_plate: 40, gear: 30, circuit: 40 },
+    requires: ['automation', 'circuit_network'],
+    unlocksBuildings: ['drone_port', 'provider_chest', 'requester_chest'],
     unlocksRecipes: [],
   },
 };

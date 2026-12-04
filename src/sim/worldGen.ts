@@ -1,5 +1,6 @@
 import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_WIDTH, STATS_BUCKET_COUNT, STATS_HISTORY_COUNT } from './registry';
 import { createInventory } from './economy';
+import { computeDepositCaps } from './deposits';
 import { createResearchState } from './research';
 import type { BuildingEntity, BuildingKind, Direction, HubStats, ItemId, WorldState } from './types';
 
@@ -60,8 +61,9 @@ export function generateResources(seed: number, width = MAP_WIDTH, height = MAP_
   const hcx = hub.x + 0.5;
   const hcy = hub.y + 0.5;
 
-  // 원거리 추가 패치(보장 패치가 덮어쓰도록 먼저 배치)
-  for (let i = 0; i < EXTRA_PATCH_COUNT; i++) {
+  // 원거리 추가 패치(보장 패치가 덮어쓰도록 먼저 배치). 개수는 면적 비례(64×64 = 10개).
+  const extraPatches = Math.max(1, Math.round((EXTRA_PATCH_COUNT * width * height) / (MAP_WIDTH * MAP_HEIGHT)));
+  for (let i = 0; i < extraPatches; i++) {
     const code = 1 + Math.floor(rng() * 3);
     let cx = 0;
     let cy = 0;
@@ -123,6 +125,11 @@ export function createBuilding(id: number, kind: BuildingKind, x: number, y: num
     active: false,
     inputCursor: 0,
     idleTicks: 0,
+    filter: null,
+    amount: kind === 'requester_chest' ? 10 : kind === 'logic_gate' ? 1 : 0,
+    gateOp: kind === 'logic_gate' ? 'gt' : 'and',
+    control: 0,
+    signal: 0,
   };
 }
 
@@ -157,6 +164,13 @@ export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT
     inventory: createInventory(),
     sandbox,
     research: createResearchState(),
+    wires: new Uint8Array(width * height),
+    drones: [],
+    nextDroneId: 1,
+    mined: new Int32Array(width * height),
+    explorations: [],
+    depositCap: computeDepositCaps(normalizedSeed, width, height),
+    signalOff: new Uint8Array(width * height),
   };
   const origin = hubOrigin(width, height);
   const hub = createBuilding(world.nextId++, 'hub', origin.x, origin.y, 0);

@@ -50,7 +50,18 @@ export class PowerSystem {
   private wireList: BuildingEntity[] = [];
   readonly stats: PowerStats = { grids: 0, supply: 0, demand: 0, satisfaction: 1, unpowered: 0 };
 
-  constructor(private readonly world: WorldState) {}
+  /**
+   * @param chargeQuery 드론 포트 수요 판정(충전 중인 대기 드론 존재 여부). 미지정 시 포트 수요 0.
+   */
+  constructor(
+    private readonly world: WorldState,
+    private readonly chargeQuery: (port: BuildingEntity) => boolean = () => false,
+  ) {}
+
+  /** 이번 틱 전력 수요 여부(드론 포트 = 충전 필요, 그 외 = 작업 가능) */
+  private wants(c: BuildingEntity): boolean {
+    return c.kind === 'drone_port' ? this.chargeQuery(c) : wantsToWork(this.world, c);
+  }
 
   markDirty(): void {
     this.dirty = true;
@@ -184,14 +195,13 @@ export class PowerSystem {
    */
   settle(): void {
     this.ensureBuilt();
-    const w = this.world;
     let totalSupply = 0;
     let totalDemand = 0;
     let met = 0;
     for (const g of this.gridList) {
       let demand = 0;
       for (const c of g.consumers) {
-        if (wantsToWork(w, c)) demand += BUILDINGS[c.kind].powerDemand;
+        if (this.wants(c)) demand += BUILDINGS[c.kind].powerDemand;
       }
       let supply = 0;
       for (const gen of g.generators) {
@@ -215,7 +225,7 @@ export class PowerSystem {
     for (const gen of this.idleGenerators) gen.active = false;
     for (const c of this.unconnected) {
       unpowered++;
-      if (wantsToWork(w, c)) totalDemand += BUILDINGS[c.kind].powerDemand;
+      if (this.wants(c)) totalDemand += BUILDINGS[c.kind].powerDemand;
     }
     const s = this.stats;
     s.grids = this.gridList.length;

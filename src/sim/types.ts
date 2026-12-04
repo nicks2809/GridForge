@@ -45,6 +45,11 @@ export type BuildingKind =
   | 'chest'
   | 'generator'
   | 'pole'
+  | 'belt_sensor'
+  | 'logic_gate'
+  | 'drone_port'
+  | 'provider_chest'
+  | 'requester_chest'
   | 'hub';
 export type RecipeId = 'smelt_iron' | 'smelt_copper' | 'gear' | 'copper_cable' | 'circuit';
 /** 레시피를 보유하는 생산 설비 종류 */
@@ -53,6 +58,19 @@ export type MachineKind = 'furnace' | 'assembler' | 'electric_assembler';
 export type RecipeClass = 'furnace' | 'assembler';
 
 export type ItemStacks = Partial<Record<ItemId, number>>;
+
+/** 조건 게이트 연산: A = 좌측 네트워크 값, B = 우측 네트워크 값, K = amount */
+export type GateOp = 'and' | 'or' | 'not' | 'gt' | 'lt' | 'eq';
+/** 신호 제어 모드: 0 = 무관, 1 = 값 > 0일 때 가동, 2 = 값 = 0일 때 가동 */
+export type ControlMode = 0 | 1 | 2;
+
+/** 건물별 사용자 설정(신호·드론). UI 변경은 CommandHistory 경유. */
+export interface BuildingConfig {
+  filter?: ItemId | null;
+  amount?: number;
+  gateOp?: GateOp;
+  control?: ControlMode;
+}
 
 /**
  * 모든 건물을 단일 구조체로 표현한다(직렬화 단순화 목적).
@@ -86,6 +104,16 @@ export interface BuildingEntity {
   inputCursor: Direction;
   /** 채굴기/생산 설비 연속 비가동 틱(병목 표시용, 상한 IDLE_TICKS_CAP) */
   idleTicks: number;
+  /** 벨트 센서 감지 아이템 / 요청 상자 요청 아이템(null = 전체/미지정) */
+  filter: ItemId | null;
+  /** 조건 게이트 비교 상수 / 요청 상자 요청 수량 */
+  amount: number;
+  /** 조건 게이트 연산 */
+  gateOp: GateOp;
+  /** 신호 제어 모드 */
+  control: ControlMode;
+  /** 조건 게이트 현재 출력(0/1, 1틱 지연 의미론을 위해 저장) */
+  signal: number;
 }
 
 export interface HubStats {
@@ -99,7 +127,41 @@ export interface HubStats {
   historyIndex: number;
 }
 
-export type ResearchId = 'logistics' | 'electronics' | 'electricity' | 'automation';
+export type ResearchId = 'logistics' | 'electronics' | 'electricity' | 'automation' | 'circuit_network' | 'robotics';
+
+/** 드론 단계: 0 = 포트 대기(충전), 1 = 적재 이동, 2 = 하역 이동, 3 = 귀환 */
+export type DronePhase = 0 | 1 | 2 | 3;
+
+export interface DroneState {
+  id: number;
+  /** 소속 드론 포트 건물 id */
+  port: number;
+  /** 현재 위치(타일 좌표, 타일 중심 = 정수 + 0.5) */
+  x: number;
+  y: number;
+  /** 직전 틱 위치(렌더링 보간용) */
+  px: number;
+  py: number;
+  phase: DronePhase;
+  /** 공급 상자 id(0 = 없음) */
+  src: number;
+  /** 요청 상자 id(0 = 없음) */
+  dst: number;
+  /** 예약/운반 아이템 */
+  item: ItemId | null;
+  /** 예약(단계 1) 또는 운반(단계 2) 수량 */
+  count: number;
+  /** 잔여 에너지(0..DRONE_ENERGY_MAX) */
+  energy: number;
+}
+
+/** 신규 패치 탐사 기록(로드 시 시드 + 순번으로 재현) */
+export interface Exploration {
+  resource: ResourceType;
+  x: number;
+  y: number;
+  radius: number;
+}
 
 export interface ResearchState {
   /** 진행 중인 연구(없으면 null) */
@@ -130,10 +192,25 @@ export interface WorldState {
   /** 샌드박스 모드: 건설 비용·해금 무시 */
   sandbox: boolean;
   research: ResearchState;
+  /** 신호선 오버레이(타일별 0/1, 점유 맵과 독립) */
+  wires: Uint8Array;
+  /** 물류 드론(id 오름차순) */
+  drones: DroneState[];
+  nextDroneId: number;
+  /** 타일별 누적 채굴량(유한 매장량) */
+  mined: Int32Array;
+  /** 탐사 기록(순서 = 적용 순서) */
+  explorations: Exploration[];
+  /** [파생] 타일별 매장 용량(시드·좌표 해시, 세이브 미포함) */
+  depositCap: Uint16Array;
+  /** [파생] 이번 틱 신호로 정지된 건물 타일(1 = 정지, 세이브 미포함) */
+  signalOff: Uint8Array;
 }
 
+/** v3 세이브의 건물 레코드(신호·드론 설정 없음) */
+export type BuildingEntityV3 = Omit<BuildingEntity, 'filter' | 'amount' | 'gateOp' | 'control' | 'signal'>;
 /** v2 세이브의 건물 레코드(idleTicks 없음) */
-export type BuildingEntityV2 = Omit<BuildingEntity, 'idleTicks'>;
+export type BuildingEntityV2 = Omit<BuildingEntityV3, 'idleTicks'>;
 /** v1 세이브의 건물 레코드(inputCursor 없음, v1 아이템/건물만 존재) */
 export type BuildingEntityV1 = Omit<BuildingEntityV2, 'inputCursor'>;
 /** v1/v2 통계(10분 이력 없음) */
@@ -171,11 +248,33 @@ export interface SaveSnapshotV3 {
   tick: number;
   nextId: number;
   hubId: number;
+  buildings: BuildingEntityV3[];
+  stats: HubStats;
+  inventory: Record<ItemId, number>;
+  sandbox: boolean;
+  research: ResearchState;
+}
+
+export interface SaveSnapshotV4 {
+  schemaVersion: 4;
+  seed: number;
+  width: number;
+  height: number;
+  tick: number;
+  nextId: number;
+  hubId: number;
   buildings: BuildingEntity[];
   stats: HubStats;
   inventory: Record<ItemId, number>;
   sandbox: boolean;
   research: ResearchState;
+  /** 신호선이 있는 타일 인덱스(오름차순) */
+  wires: number[];
+  drones: DroneState[];
+  nextDroneId: number;
+  /** [타일 인덱스, 누적 채굴량] 희소 목록(인덱스 오름차순, 0 제외) */
+  mined: Array<[number, number]>;
+  explorations: Exploration[];
 }
 
 export type PlaceResult = { ok: true; id: number } | { ok: false; reason: string };

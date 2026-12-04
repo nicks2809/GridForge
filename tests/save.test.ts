@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { migrateV1toV2, migrateV2toV3 } from '../src/sim/save';
+import { migrateV1toV2, migrateV2toV3, migrateV3toV4 } from '../src/sim/save';
 import { beltLoop, buildRealTerrainPowered, newEngine } from './helpers';
 // v1 코드(커밋 94dd540)로 실제 생성한 세이브(시드 2024, tick 613)
 import v1Json from './fixtures/save-v1.json?raw';
 // v2 코드(커밋 f4bc2bb)로 실제 생성한 세이브(시드 2025, tick 640: 생산 라인·전력·지하 벨트·분배기·상자)
 import v2FixtureJson from './fixtures/save-v2.json?raw';
+// v3 코드(커밋 4c1f568)로 실제 생성한 세이브(시드 3030, tick 600: 진행 모드·연구 진행·생산 라인·전력·지하 벨트·분배기·상자)
+import v3FixtureJson from './fixtures/save-v3.json?raw';
 
 /**
  * 시드 지형(강제 자원 지정 없이)만으로 생산 라인을 구성한다.
@@ -115,7 +117,7 @@ describe('save', () => {
       expect(stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
     });
 
-    it('v1 세이브를 불러와 상태를 보존하고 현재 버전(v3)으로 재저장·재로드 후 동일하게 진행한다', () => {
+    it('v1 세이브를 불러와 상태를 보존하고 현재 버전(v4)으로 재저장·재로드 후 동일하게 진행한다', () => {
       const raw = JSON.parse(v1Json);
       const r = SimulationEngine.fromJSON(v1Json);
       if (!r.ok) throw new Error(r.error);
@@ -130,9 +132,9 @@ describe('save', () => {
       );
       expect(e.countHeldItems()).toBe(heldV1);
 
-      const v3Json = JSON.stringify(e.serialize());
-      expect(JSON.parse(v3Json).schemaVersion).toBe(3);
-      const r2 = SimulationEngine.fromJSON(v3Json);
+      const v4Json = JSON.stringify(e.serialize());
+      expect(JSON.parse(v4Json).schemaVersion).toBe(4);
+      const r2 = SimulationEngine.fromJSON(v4Json);
       if (!r2.ok) throw new Error(r2.error);
       e.stepMany(1200);
       r2.engine.stepMany(1200);
@@ -176,7 +178,7 @@ describe('save', () => {
     expect(a.startResearch('logistics').ok).toBe(true);
     a.stepMany(4321);
     const snap = a.serialize();
-    expect(snap.schemaVersion).toBe(3);
+    expect(snap.schemaVersion).toBe(4);
     expect(snap.sandbox).toBe(false);
     expect(snap.research.active).toBe('logistics');
     // 시작 재고(철판 150 - 건설 31)에서 철판 30, 톱니 12(전량) 투입
@@ -296,6 +298,123 @@ describe('save', () => {
       if (!r.ok) throw new Error(r.error);
       expect(r.engine.world.research.progress.electricity.gear).toBe(3);
       expect(r.engine.world.research.progress.logistics).toEqual({});
+    });
+  });
+
+  describe('v3 → v4 마이그레이션', () => {
+    it('픽스처는 v3 형식이다(신호·드론 설정·신호선·채굴량 없음)', () => {
+      const raw = JSON.parse(v3FixtureJson);
+      expect(raw.schemaVersion).toBe(3);
+      expect(raw.sandbox).toBe(false);
+      expect(raw.buildings.every((b: Record<string, unknown>) => !('control' in b) && !('filter' in b) && 'idleTicks' in b)).toBe(true);
+      expect('wires' in raw || 'drones' in raw || 'mined' in raw || 'explorations' in raw).toBe(false);
+    });
+
+    it('migrateV3toV4는 입력을 변경하지 않는 순수 함수다', () => {
+      const raw = JSON.parse(v3FixtureJson);
+      const before = JSON.stringify(raw);
+      const m = migrateV3toV4(raw);
+      expect(JSON.stringify(raw)).toBe(before);
+      expect(m.schemaVersion).toBe(4);
+      const bs = m.buildings as Array<Record<string, unknown>>;
+      expect(bs.every((b) => b.filter === null && b.amount === 0 && b.gateOp === 'and' && b.control === 0 && b.signal === 0)).toBe(true);
+      expect([m.wires, m.drones, m.mined, m.explorations, m.nextDroneId]).toEqual([[], [], [], [], 1]);
+    });
+
+    it('v3 세이브를 불러와 진행 모드·재고·연구를 보존하고 v4 재저장·재로드 후 동일하게 진행한다', () => {
+      const raw = JSON.parse(v3FixtureJson);
+      const r = SimulationEngine.fromJSON(v3FixtureJson);
+      if (!r.ok) throw new Error(r.error);
+      const e = r.engine;
+      expect(e.tick).toBe(raw.tick);
+      expect(e.world.buildingList.length).toBe(raw.buildings.length);
+      expect(e.sandbox).toBe(false);
+      expect(e.inventory).toEqual(raw.inventory);
+      expect(e.world.research.active).toBe('electricity');
+      expect(e.world.research.completed).toEqual(['logistics', 'electronics']);
+      expect(e.isUnlocked('splitter')).toBe(true);
+      expect(e.isUnlocked('belt_sensor')).toBe(false);
+      const held = raw.buildings.reduce(
+        (s: number, b: { item: string | null; input: Record<string, number>; output: Record<string, number> }) =>
+          s + (b.item ? 1 : 0) + Object.values(b.input).reduce((a, n) => a + n, 0) + Object.values(b.output).reduce((a, n) => a + n, 0),
+        0,
+      );
+      expect(e.countHeldItems()).toBe(held);
+      const chestTotal = (eng: SimulationEngine) =>
+        eng.world.buildingList.filter((b) => b.kind === 'chest').reduce((s, b) => s + Object.values(b.output).reduce((a, n) => a + (n ?? 0), 0), 0);
+      const chestsBefore = chestTotal(e);
+      const json = JSON.stringify(e.serialize());
+      expect(JSON.parse(json).schemaVersion).toBe(4);
+      const r2 = SimulationEngine.fromJSON(json);
+      if (!r2.ok) throw new Error(r2.error);
+      e.stepMany(1500);
+      r2.engine.stepMany(1500);
+      expect(JSON.stringify(r2.engine.serialize())).toBe(JSON.stringify(e.serialize()));
+      // 진행 모드이므로 채굴량이 누적되기 시작한다
+      expect(e.serialize().mined.length).toBeGreaterThan(0);
+      expect(chestTotal(e)).toBeGreaterThan(chestsBefore); // 채굴 라인 계속 동작
+    });
+
+    it('손상된 v3 세이브는 마이그레이션 후에도 거부된다', () => {
+      const raw = JSON.parse(v3FixtureJson);
+      raw.buildings[3].idleTicks = -1;
+      expect(SimulationEngine.fromSnapshot(raw).ok).toBe(false);
+    });
+  });
+
+  describe('v4 손상 데이터 거부', () => {
+    const base = () => {
+      const e = newEngine(21);
+      e.place('drone_port', 5, 5, 0);
+      e.place('logic_gate', 7, 5, 0);
+      e.place('belt_sensor', 8, 5, 1);
+      e.place('requester_chest', 9, 5, 1);
+      e.placeWire(7, 6);
+      e.placeWire(8, 6);
+      return JSON.parse(JSON.stringify(e.serialize()));
+    };
+    const idx = (d: any, kind: string) => d.buildings.findIndex((b: any) => b.kind === kind);
+    const withB = (d: any, kind: string, patch: Record<string, unknown>) => ({
+      ...d,
+      buildings: d.buildings.map((b: any, i: number) => (i === idx(d, kind) ? { ...b, ...patch } : b)),
+    });
+    const cases: Array<[string, (d: any) => unknown]> = [
+      ['control 누락', (d) => withB(d, 'belt_sensor', { control: undefined })],
+      ['control 범위 초과', (d) => withB(d, 'belt_sensor', { control: 3 })],
+      ['제어 불가 건물의 control', (d) => withB(d, 'logic_gate', { control: 1 })],
+      ['알 수 없는 gateOp', (d) => withB(d, 'logic_gate', { gateOp: 'xor' })],
+      ['게이트 외 signal', (d) => withB(d, 'belt_sensor', { signal: 1 })],
+      ['signal 범위 초과', (d) => withB(d, 'logic_gate', { signal: 2 })],
+      ['필터 불가 건물의 filter', (d) => withB(d, 'logic_gate', { filter: 'gear' })],
+      ['알 수 없는 filter', (d) => withB(d, 'belt_sensor', { filter: 'gold' })],
+      ['요청 수량 상자 용량 초과', (d) => withB(d, 'requester_chest', { amount: 49 })],
+      ['wires 범위 밖', (d) => ({ ...d, wires: [64 * 64] })],
+      ['wires 정렬/중복 오류', (d) => ({ ...d, wires: [d.wires[1], d.wires[0]] })],
+      ['drones 누락', (d) => ({ ...d, drones: undefined })],
+      ['드론 소속 포트 없음', (d) => ({ ...d, drones: d.drones.map((x: any) => ({ ...x, port: d.buildings[idx(d, 'logic_gate')].id })) })],
+      ['드론 id 중복', (d) => ({ ...d, drones: [d.drones[0], d.drones[0]] })],
+      ['드론 id ≥ nextDroneId', (d) => ({ ...d, nextDroneId: 1 })],
+      ['드론 단계-화물 불일치', (d) => ({ ...d, drones: [{ ...d.drones[0], phase: 2 }, d.drones[1]] })],
+      ['드론 에너지 초과', (d) => ({ ...d, drones: [{ ...d.drones[0], energy: 601 }, d.drones[1]] })],
+      ['드론 좌표 범위 밖', (d) => ({ ...d, drones: [{ ...d.drones[0], x: -1 }, d.drones[1]] })],
+      ['explorations 타입 오류', (d) => ({ ...d, explorations: {} })],
+      ['탐사 반경 범위 밖', (d) => ({ ...d, explorations: [{ resource: 'coal', x: 3, y: 3, radius: 50 }] })],
+    ];
+    for (const [name, mutate] of cases) {
+      it(name, () => {
+        const r = SimulationEngine.fromSnapshot(mutate(base()));
+        expect(r.ok).toBe(false);
+        if (!r.ok) expect(r.error.length).toBeGreaterThan(0);
+      });
+    }
+
+    it('정상 v4(신호선·드론·설정 포함)는 수락되고 재저장 결과가 같다', () => {
+      const d = base();
+      const r = SimulationEngine.fromSnapshot(d);
+      if (!r.ok) throw new Error(r.error);
+      expect(JSON.parse(JSON.stringify(r.engine.serialize()))).toEqual(d);
+      expect(r.engine.world.drones).toHaveLength(2);
+      expect(r.engine.hasWire(7, 6)).toBe(true);
     });
   });
 });

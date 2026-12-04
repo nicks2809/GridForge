@@ -2,7 +2,7 @@ import { BUILDINGS, isMachineKind } from './registry';
 import { planPaste } from './blueprint';
 import type { Blueprint } from './blueprint';
 import type { SimulationEngine } from './engine';
-import type { BuildingKind, Direction, PlaceResult, RecipeId } from './types';
+import type { BuildingConfig, BuildingKind, Direction, PlaceResult, RecipeId } from './types';
 
 /**
  * 커맨드 패턴 실행 취소/다시 실행 이력.
@@ -15,9 +15,11 @@ import type { BuildingKind, Direction, PlaceResult, RecipeId } from './types';
 
 type Rec =
   | { t: 'place'; kind: BuildingKind; x: number; y: number; dir: Direction; prevDir: Direction | null; id: number; done: boolean }
-  | { t: 'remove'; kind: BuildingKind; x: number; y: number; dir: Direction; recipe: RecipeId | null; id: number; done: boolean }
+  | { t: 'remove'; kind: BuildingKind; x: number; y: number; dir: Direction; recipe: RecipeId | null; config: BuildingConfig; id: number; done: boolean }
   | { t: 'rotate'; x: number; y: number; id: number; from: Direction; to: Direction; done: boolean }
-  | { t: 'recipe'; x: number; y: number; id: number; from: RecipeId | null; to: RecipeId | null; done: boolean };
+  | { t: 'recipe'; x: number; y: number; id: number; from: RecipeId | null; to: RecipeId | null; done: boolean }
+  | { t: 'config'; x: number; y: number; id: number; from: BuildingConfig; to: BuildingConfig; done: boolean }
+  | { t: 'wire'; x: number; y: number; on: boolean; id: number; done: boolean };
 
 interface Entry {
   label: string;
@@ -124,7 +126,7 @@ export class CommandHistory {
   remove(x: number, y: number): boolean {
     const b = this.engine.getBuildingAt(x, y);
     if (!b) return false;
-    const rec: Rec = { t: 'remove', kind: b.kind, x: b.x, y: b.y, dir: b.dir, recipe: b.recipe, id: b.id, done: true };
+    const rec: Rec = { t: 'remove', kind: b.kind, x: b.x, y: b.y, dir: b.dir, recipe: b.recipe, config: this.engine.configOf(b), id: b.id, done: true };
     if (!this.engine.remove(x, y)) return false;
     this.record('철거', rec);
     return true;
@@ -145,6 +147,33 @@ export class CommandHistory {
     const from = b.recipe;
     if (!this.engine.setRecipe(x, y, recipe)) return false;
     if (from !== recipe) this.record('레시피 변경', { t: 'recipe', x: b.x, y: b.y, id: b.id, from, to: recipe, done: true });
+    return true;
+  }
+
+  /** 건물 설정 변경(필터·수량·게이트 연산·신호 제어) */
+  configure(x: number, y: number, patch: BuildingConfig): boolean {
+    const b = this.engine.getBuildingAt(x, y);
+    if (!b) return false;
+    const all = this.engine.configOf(b);
+    const from: BuildingConfig = {};
+    for (const k of Object.keys(patch) as Array<keyof BuildingConfig>) (from as Record<string, unknown>)[k] = all[k];
+    if (!this.engine.configure(x, y, patch)) return false;
+    const changed = (Object.keys(patch) as Array<keyof BuildingConfig>).some((k) => from[k] !== patch[k]);
+    if (changed) this.record('설정 변경', { t: 'config', x: b.x, y: b.y, id: b.id, from, to: { ...patch }, done: true });
+    return true;
+  }
+
+  /** 신호선 설치 */
+  placeWire(x: number, y: number): PlaceResult {
+    const r = this.engine.placeWire(x, y);
+    if (r.ok) this.record('신호선', { t: 'wire', x, y, on: true, id: 0, done: true });
+    return r;
+  }
+
+  /** 신호선 철거 */
+  removeWire(x: number, y: number): boolean {
+    if (!this.engine.removeWire(x, y)) return false;
+    this.record('신호선 철거', { t: 'wire', x, y, on: false, id: 0, done: true });
     return true;
   }
 
@@ -183,6 +212,7 @@ export class CommandHistory {
         if (!res.ok) return false;
         const b = eng.getBuilding(res.id)!;
         if (isMachineKind(b.kind) && b.recipe !== r.recipe) eng.setRecipe(r.x, r.y, r.recipe);
+        eng.configure(r.x, r.y, r.config);
         this.remap(r.id, res.id);
         r.id = res.id; // 처리 중인 항목은 스택 밖이므로 직접 갱신
         return true;
@@ -191,6 +221,10 @@ export class CommandHistory {
         return this.turnTo(r.x, r.y, r.id, r.from);
       case 'recipe':
         return this.buildingIs(r.x, r.y, r.id) !== null && eng.setRecipe(r.x, r.y, r.from);
+      case 'config':
+        return this.buildingIs(r.x, r.y, r.id) !== null && eng.configure(r.x, r.y, r.from);
+      case 'wire':
+        return r.on ? eng.removeWire(r.x, r.y) : eng.placeWire(r.x, r.y).ok;
     }
   }
 
@@ -214,6 +248,10 @@ export class CommandHistory {
         return this.turnTo(r.x, r.y, r.id, r.to);
       case 'recipe':
         return this.buildingIs(r.x, r.y, r.id) !== null && eng.setRecipe(r.x, r.y, r.to);
+      case 'config':
+        return this.buildingIs(r.x, r.y, r.id) !== null && eng.configure(r.x, r.y, r.to);
+      case 'wire':
+        return r.on ? eng.placeWire(r.x, r.y).ok : eng.removeWire(r.x, r.y);
     }
   }
 
