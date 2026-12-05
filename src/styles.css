@@ -160,9 +160,12 @@ body {
 }
 
 #stats {
-  top: 64px;
+  top: var(--hud-top, 64px);
   left: 8px;
   min-width: 210px;
+  /* 하단 미니맵(168px)과 겹치지 않도록 높이 제한 · 스크롤 */
+  max-height: calc(100vh - var(--hud-top, 64px) - 34px - 168px - 16px);
+  overflow-y: auto;
 }
 
 #stats table {
@@ -227,7 +230,7 @@ body {
 }
 
 #inspector {
-  top: 64px;
+  top: var(--hud-top, 64px);
   right: 8px;
   width: 250px;
 }
@@ -357,7 +360,7 @@ body {
   transform: translateX(-50%) translateY(0);
 }
 
-@media (max-width: 1500px) {
+@media (max-width: 2400px) {
   .tool .label {
     display: none;
   }
@@ -484,7 +487,8 @@ body {
   right: 8px;
   bottom: 96px;
   width: 270px;
-  max-height: calc(100vh - 420px);
+  /* 인스펙터(또는 상단 바) 아래 남은 공간만 사용(--insp-bottom은 HUD가 갱신) */
+  max-height: calc(100vh - 96px - var(--insp-bottom, 64px) - 8px);
   min-height: 0;
   overflow-y: auto;
 }
@@ -596,7 +600,83 @@ body {
 }
 
 @media (max-height: 760px) {
-  #research {
-    max-height: 40vh;
+  #research h3 {
+    margin-bottom: 4px;
+  }
+}
+
+/* ---- 4주차: 맵 크기 · 소리 · 탐사 · 설정 · 미니맵 ---- */
+.select {
+  background: #11161d;
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 3px 4px;
+  font: inherit;
+}
+
+.badge-legend .b.signal {
+  background: #4dd0e1;
+}
+
+.explore-row {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.config:empty {
+  display: none;
+}
+
+.config {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--panel-border);
+}
+
+.cfg-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.cfg-row .k {
+  color: var(--muted);
+}
+
+.cfg-input {
+  width: 140px;
+  background: #11161d;
+  border: 1px solid var(--panel-border);
+  color: var(--text);
+  border-radius: 5px;
+  padding: 2px 4px;
+  font: inherit;
+  font-size: 12px;
+}
+
+#minimap {
+  position: absolute;
+  left: 8px;
+  bottom: 34px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: #0d1015;
+  cursor: pointer;
+  image-rendering: pixelated;
+}
+
+@media (max-height: 820px) {
+  #minimap {
+    display: none;
+  }
+
+  #stats {
+    max-height: calc(100vh - var(--hud-top, 64px) - 96px);
   }
 }

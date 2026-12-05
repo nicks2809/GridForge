@@ -2,17 +2,20 @@ import './styles.css';
 import { SimulationEngine } from './sim/engine';
 import { CommandHistory } from './sim/history';
 import { parseBlueprint, serializeBlueprint } from './sim/blueprint';
-import { BUILDINGS, RECIPES, RESEARCH, TICK_MS } from './sim/registry';
-import type { ResearchId } from './sim/types';
+import { BUILDINGS, ITEMS, RECIPES, RESEARCH, TICK_MS } from './sim/registry';
+import type { BuildingConfig, ResearchId, ResourceType } from './sim/types';
 import { Camera } from './render/camera';
 import { Renderer } from './render/renderer';
+import { Minimap } from './render/minimap';
+import { SoundFx } from './audio/sound';
 import { InputController, createInteractionState } from './input/controller';
 import type { InteractionState } from './input/controller';
 import { Hud, SPEEDS } from './ui/hud';
 
-const SAVE_KEY = 'gridforge.save.v3';
-/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v3로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
+const SAVE_KEY = 'gridforge.save.v4';
+/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v4로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
 const LEGACY_SAVE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['gridforge.save.v3', '3주차(v3)'],
   ['gridforge.save.v2', '2주차(v2)'],
   ['gridforge.save.v1', '1주차(v1)'],
 ];
@@ -32,6 +35,8 @@ class App {
   private readonly renderer: Renderer;
   private readonly controller: InputController;
   private readonly hud: Hud;
+  private readonly minimap: Minimap;
+  private readonly sound = new SoundFx();
   private readonly state: InteractionState = createInteractionState();
   private rafId = 0;
   private lastFrame = 0;
@@ -66,6 +71,8 @@ class App {
         onToast: (m) => this.hud.toast(m),
         onTogglePause: () => this.togglePause(),
         onSpeedStep: (d) => this.stepSpeed(d),
+        onSound: (cue) => this.sound.play(cue),
+        onToggleMute: () => this.toggleMute(),
       },
     );
 
@@ -76,9 +83,9 @@ class App {
         this.state.speed = sp;
         this.markDirty();
       },
-      onNewMap: (seed) => this.newWorld(seed ?? randomSeed(), true),
+      onNewMap: (seed, size) => this.newWorld(seed ?? randomSeed(), true, size),
       onSave: () => this.save(true),
-      onReset: () => this.newWorld(this.engine.world.seed, true),
+      onReset: () => this.newWorld(this.engine.world.seed, true, this.engine.world.width),
       onRecipe: (r) => {
         const sel = this.selected();
         if (sel && !this.history.setRecipe(sel.x, sel.y, r)) {
@@ -87,6 +94,9 @@ class App {
         }
         this.markDirty();
       },
+      onConfigure: (patch) => this.configureSelected(patch),
+      onExplore: (res) => this.explore(res),
+      onToggleMute: () => this.toggleMute(),
       onRotateSelected: () => {
         const sel = this.selected();
         if (sel) this.history.rotate(sel.x, sel.y);
@@ -101,7 +111,7 @@ class App {
       onRedo: () => this.controller.redo(),
       onSandbox: (on) => {
         this.engine.setSandbox(on);
-        this.hud.toast(on ? '샌드박스 켬: 건설 비용·연구 해금을 무시합니다.' : '샌드박스 끔: 허브 재고로 건설하고 연구로 해금합니다.', 2600);
+        this.hud.toast(on ? '샌드박스 켬: 건설 비용·연구 해금을 무시하고 채굴량을 누적하지 않습니다.' : '샌드박스 끔: 허브 재고로 건설하고 연구로 해금합니다.', 2600);
         this.controller.refreshPaste();
         this.markDirty();
       },
@@ -114,7 +124,12 @@ class App {
       },
     });
     this.hud.setSeed(this.engine.world.seed);
+    this.hud.setMapSize(this.engine.world.width);
+    this.hud.setMuted(this.sound.muted);
     if (loaded.message) this.hud.toast(loaded.message, 3200);
+    const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement | null;
+    if (!minimapCanvas) throw new Error('#minimap canvas not found');
+    this.minimap = new Minimap(minimapCanvas, this.camera, () => this.markDirty());
 
     this.autosaveTimer = window.setInterval(() => this.save(false), AUTOSAVE_MS);
     document.addEventListener('visibilitychange', this.onVisibility);
@@ -147,7 +162,7 @@ class App {
         return {
           engine: r.engine,
           message: legacyLabel
-            ? `${legacyLabel} 세이브를 v3로 변환해 불러왔습니다(샌드박스 모드 유지).`
+            ? `${legacyLabel} 세이브를 v4로 변환해 불러왔습니다${r.engine.sandbox ? '(샌드박스 모드 유지)' : ''}.`
             : '저장된 게임을 불러왔습니다.',
         };
       }
@@ -166,20 +181,51 @@ class App {
   }
 
   /** 새 맵/초기화: 현재 모드(샌드박스 여부)를 유지한다. */
-  private newWorld(seed: number, confirmFirst: boolean): void {
+  private newWorld(seed: number, confirmFirst: boolean, size = 64): void {
     const sandbox = this.engine.sandbox;
     const mode = sandbox ? '샌드박스' : '진행 모드';
-    if (confirmFirst && !window.confirm(`시드 ${seed}로 새로 시작합니다(${mode}). 현재 진행 상황은 사라집니다. 계속할까요?`)) return;
-    this.engine = SimulationEngine.create(seed, { sandbox });
+    if (confirmFirst && !window.confirm(`시드 ${seed}, ${size}×${size}로 새로 시작합니다(${mode}). 현재 진행 상황은 사라집니다. 계속할까요?`)) return;
+    this.engine = SimulationEngine.create(seed, { sandbox, width: size, height: size });
     this.history = new CommandHistory(this.engine);
     this.state.selectedId = null;
     this.controller.setPaste(null);
     this.acc = 0;
+    this.camera.setWorldSize(size, size);
     this.centerOnHub();
     this.hud.setSeed(this.engine.world.seed);
+    this.hud.setMapSize(size);
     this.save(false);
-    this.hud.toast(`새 맵 생성 (시드 ${this.engine.world.seed}, ${mode})`);
+    this.hud.toast(`새 맵 생성 (시드 ${this.engine.world.seed}, ${size}×${size}, ${mode})`);
     this.markDirty();
+  }
+
+  private configureSelected(patch: BuildingConfig): void {
+    const sel = this.selected();
+    if (sel && !this.history.configure(sel.x, sel.y, patch)) {
+      this.hud.toast('설정을 바꿀 수 없습니다(범위를 확인하세요).');
+      this.sound.play('error');
+    }
+    this.markDirty();
+  }
+
+  private explore(res: ResourceType): void {
+    const r = this.engine.explore(res);
+    if (!r.ok) {
+      this.hud.toast(`탐사 실패: ${r.reason}`, 2600);
+      this.sound.play('error');
+      return;
+    }
+    this.hud.toast(`탐사 성공: ${ITEMS[res].name} 패치 ${r.tiles}칸 발견 (${r.x}, ${r.y})`, 3200);
+    this.sound.play('explore');
+    this.camera.centerOn(r.x + 0.5, r.y + 0.5);
+    this.markDirty();
+  }
+
+  private toggleMute(): void {
+    this.sound.setMuted(!this.sound.muted);
+    this.hud.setMuted(this.sound.muted);
+    if (!this.sound.muted) this.sound.play('toggle');
+    this.hud.toast(this.sound.muted ? '효과음 끔' : '효과음 켬');
   }
 
   private setResearch(id: ResearchId | null): void {
@@ -197,6 +243,7 @@ class App {
     const spec = RESEARCH[id];
     const unlocks = [...spec.unlocksBuildings.map((k) => BUILDINGS[k].name), ...spec.unlocksRecipes.map((r) => RECIPES[r].name)];
     this.hud.toast(`연구 완료: ${spec.name} — 해금: ${unlocks.join(', ')}`, 4000);
+    this.sound.play('research');
     this.markDirty();
   }
 
@@ -281,19 +328,39 @@ class App {
     if (this.hudDirty || this.hudAcc >= HUD_INTERVAL_MS) {
       if (this.hudAcc >= HUD_INTERVAL_MS) this.controller.refreshPaste(); // 재고 변동 반영
       this.hud.update(this.engine, this.state, this.history);
+      this.minimap.update(this.engine);
       this.hudAcc = 0;
       this.hudDirty = false;
     }
   };
 
   /** 디버그/검증용 상태 조회 */
-  debugInfo(): { tick: number; buildings: number; seed: number; sandbox: boolean; research: readonly string[] } {
+  debugInfo(): {
+    tick: number;
+    buildings: number;
+    seed: number;
+    sandbox: boolean;
+    research: readonly string[];
+    width: number;
+    drones: number;
+    wires: number;
+    explorations: number;
+    audio: string;
+    muted: boolean;
+  } {
+    const w = this.engine.world;
     return {
       tick: this.engine.tick,
-      buildings: this.engine.world.buildingList.length,
-      seed: this.engine.world.seed,
+      buildings: w.buildingList.length,
+      seed: w.seed,
       sandbox: this.engine.sandbox,
-      research: this.engine.world.research.completed,
+      research: w.research.completed,
+      width: w.width,
+      drones: w.drones.length,
+      wires: this.engine.signals.wireTiles,
+      explorations: w.explorations.length,
+      audio: this.sound.state,
+      muted: this.sound.muted,
     };
   }
 
@@ -314,6 +381,8 @@ class App {
     this.controller.dispose();
     this.hud.dispose();
     this.renderer.dispose();
+    this.minimap.dispose();
+    this.sound.dispose();
   }
 }
 

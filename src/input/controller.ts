@@ -7,7 +7,7 @@ import type { SimulationEngine } from '../sim/engine';
 import type { BuildingKind, Direction } from '../sim/types';
 import type { Camera } from '../render/camera';
 
-export type Tool = BuildingKind | 'remove' | 'blueprint' | null;
+export type Tool = BuildingKind | 'remove' | 'blueprint' | 'wire' | null;
 /** 툴바에 노출되는 도구 식별자('tunnel'은 입구/출구 자동 교대 도구) */
 export type ToolId =
   | 'belt'
@@ -21,6 +21,12 @@ export type ToolId =
   | 'electric_assembler'
   | 'generator'
   | 'pole'
+  | 'wire'
+  | 'belt_sensor'
+  | 'logic_gate'
+  | 'drone_port'
+  | 'provider_chest'
+  | 'requester_chest'
   | 'blueprint'
   | 'remove';
 
@@ -37,6 +43,12 @@ export const TOOL_ORDER: readonly ToolId[] = [
   'electric_assembler',
   'generator',
   'pole',
+  'wire',
+  'belt_sensor',
+  'logic_gate',
+  'drone_port',
+  'provider_chest',
+  'requester_chest',
   'blueprint',
   'remove',
 ];
@@ -54,6 +66,12 @@ export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
   electric_assembler: 'Digit9',
   generator: 'KeyG',
   pole: 'KeyP',
+  wire: 'KeyL',
+  belt_sensor: 'KeyE',
+  logic_gate: 'KeyT',
+  drone_port: 'KeyU',
+  provider_chest: 'KeyI',
+  requester_chest: 'KeyO',
   blueprint: 'KeyB',
   remove: 'KeyX',
 };
@@ -71,7 +89,7 @@ export function toolFromId(id: ToolId): Tool {
 
 /** 도구 식별자가 배치하는 건물(잠금/비용 표시용, 비건물 도구는 null) */
 export function toolBuildingKind(id: ToolId): BuildingKind | null {
-  if (id === 'remove' || id === 'blueprint') return null;
+  if (id === 'remove' || id === 'blueprint' || id === 'wire') return null;
   return id === 'tunnel' ? 'tunnel_in' : id;
 }
 
@@ -87,8 +105,11 @@ function isTunnelTool(tool: Tool): boolean {
 
 /** 건물 배치 도구 여부 */
 export function isBuildTool(tool: Tool): tool is BuildingKind {
-  return tool !== null && tool !== 'remove' && tool !== 'blueprint';
+  return tool !== null && tool !== 'remove' && tool !== 'blueprint' && tool !== 'wire';
 }
+
+/** 효과음 종류(입력 결과 피드백) */
+export type SoundCue = 'place' | 'remove' | 'error';
 
 export interface InteractionState {
   tool: Tool;
@@ -138,9 +159,11 @@ export interface ControllerCallbacks {
   onToast(message: string): void;
   onTogglePause(): void;
   onSpeedStep(delta: number): void;
+  onSound?(cue: SoundCue): void;
+  onToggleMute?(): void;
 }
 
-type DragMode = 'none' | 'place' | 'remove' | 'pan' | 'select';
+type DragMode = 'none' | 'place' | 'remove' | 'pan' | 'select' | 'wire' | 'unwire';
 
 const KEY_PAN_PX_PER_SEC = 700;
 
@@ -282,6 +305,12 @@ export class InputController {
     if (!this.state.hoverInside) return;
     this.lastTileX = x;
     this.lastTileY = y;
+    if (e.button === 2 && this.state.tool === 'wire') {
+      this.dragMode = 'unwire';
+      this.getHistory().beginBatch('신호선 철거');
+      this.unwireAt(x, y);
+      return;
+    }
     if (e.button === 2) {
       this.dragMode = 'remove';
       this.getHistory().beginBatch('철거');
@@ -310,14 +339,26 @@ export class InputController {
       this.cb.onChange();
       return;
     }
+    if (tool === 'wire') {
+      this.dragMode = 'wire';
+      this.getHistory().beginBatch('신호선');
+      this.wireAt(x, y, true);
+      this.cb.onChange();
+      return;
+    }
     this.dragMode = 'place';
     const history = this.getHistory();
     history.beginBatch('배치');
     const r = history.place(tool, x, y, this.state.dir);
-    if (!r.ok) this.cb.onToast(r.reason);
-    else if (isTunnelTool(tool)) {
-      // 지하 벨트: 입구 배치 후 출구, 출구 배치 후 다시 입구(드래그 연속 배치 없음)
-      this.state.tool = tool === 'tunnel_in' ? 'tunnel_out' : 'tunnel_in';
+    if (!r.ok) {
+      this.cb.onToast(r.reason);
+      this.cb.onSound?.('error');
+    } else {
+      this.cb.onSound?.('place');
+      if (isTunnelTool(tool)) {
+        // 지하 벨트: 입구 배치 후 출구, 출구 배치 후 다시 입구(드래그 연속 배치 없음)
+        this.state.tool = tool === 'tunnel_in' ? 'tunnel_out' : 'tunnel_in';
+      }
     }
     if (isTunnelTool(tool)) {
       this.dragMode = 'none';
@@ -332,6 +373,7 @@ export class InputController {
     const r = this.getHistory().pasteBlueprint(bp, x, y);
     if (r.ok) this.cb.onToast(`청사진 배치: 건물 ${r.placed}개`);
     else this.cb.onToast(r.reason);
+    this.cb.onSound?.(r.ok ? 'place' : 'error');
     this.refreshPaste();
     this.cb.onChange();
   }
@@ -343,7 +385,7 @@ export class InputController {
       this.panLastY = e.clientY;
     }
     this.updateHover(e);
-    if (this.dragMode !== 'place' && this.dragMode !== 'remove') return;
+    if (this.dragMode !== 'place' && this.dragMode !== 'remove' && this.dragMode !== 'wire' && this.dragMode !== 'unwire') return;
     const engine = this.getEngine();
     const history = this.getHistory();
     const tx = Math.max(0, Math.min(engine.world.width - 1, this.state.hoverX));
@@ -359,6 +401,10 @@ export class InputController {
       const ny = this.lastTileY + sy;
       if (this.dragMode === 'remove') {
         this.removeAt(nx, ny);
+      } else if (this.dragMode === 'wire') {
+        this.wireAt(nx, ny, false);
+      } else if (this.dragMode === 'unwire') {
+        this.unwireAt(nx, ny);
       } else if (isBuildTool(this.state.tool)) {
         if (this.state.tool === 'belt') {
           const dir = dirFromDelta(sx, sy);
@@ -378,7 +424,7 @@ export class InputController {
   private onPointerUp(e: PointerEvent): void {
     if (this.canvas.hasPointerCapture(e.pointerId)) this.canvas.releasePointerCapture(e.pointerId);
     if (this.dragMode === 'select') this.finishSelection();
-    if (this.dragMode === 'place' || this.dragMode === 'remove') this.getHistory().endBatch();
+    if (this.dragMode === 'place' || this.dragMode === 'remove' || this.dragMode === 'wire' || this.dragMode === 'unwire') this.getHistory().endBatch();
     this.dragMode = 'none';
     this.cb.onChange();
   }
@@ -403,12 +449,39 @@ export class InputController {
   private removeAt(x: number, y: number): void {
     const engine = this.getEngine();
     const b = engine.getBuildingAt(x, y);
-    if (!b) return;
+    if (!b) {
+      // 빈 칸: 신호선 철거(건물 아래 신호선은 신호선 도구 우클릭으로 철거)
+      if (engine.hasWire(x, y) && this.getHistory().removeWire(x, y)) {
+        this.cb.onSound?.('remove');
+        this.cb.onChange();
+      }
+      return;
+    }
     if (!BUILDINGS[b.kind].removable) {
       if (this.dragMode !== 'remove' || (x === this.lastTileX && y === this.lastTileY)) this.cb.onToast('허브는 철거할 수 없습니다.');
       return;
     }
-    if (this.getHistory().remove(x, y) && this.state.selectedId === b.id) this.state.selectedId = null;
+    if (this.getHistory().remove(x, y)) {
+      if (this.state.selectedId === b.id) this.state.selectedId = null;
+      this.cb.onSound?.('remove');
+    }
+    this.cb.onChange();
+  }
+
+  /** 신호선 칠하기(이미 있는 칸은 건너뜀, 실패 사유는 시작 칸에서만 알림) */
+  private wireAt(x: number, y: number, first: boolean): void {
+    const engine = this.getEngine();
+    if (engine.hasWire(x, y)) return;
+    const r = this.getHistory().placeWire(x, y);
+    if (r.ok) this.cb.onSound?.('place');
+    else if (first) {
+      this.cb.onToast(r.reason);
+      this.cb.onSound?.('error');
+    }
+  }
+
+  private unwireAt(x: number, y: number): void {
+    if (this.getEngine().hasWire(x, y) && this.getHistory().removeWire(x, y)) this.cb.onSound?.('remove');
     this.cb.onChange();
   }
 
@@ -498,6 +571,9 @@ export class InputController {
         this.cb.onToast(this.state.showBottlenecks ? '병목 표시 켬' : '병목 표시 끔');
         this.cb.onChange();
         break;
+      case 'KeyM':
+        this.cb.onToggleMute?.();
+        break;
       case 'Escape':
         this.state.tool = null;
         this.state.selectedId = null;
@@ -526,6 +602,11 @@ export class InputController {
     }
     const kind = toolBuildingKind(id);
     const engine = this.getEngine();
+    if (id === 'wire' && !engine.isWireUnlocked()) {
+      const r = engine.canPlaceWire(-1, -1);
+      this.cb.onToast(`신호선: ${r.ok ? '잠김' : r.reason}`);
+      return;
+    }
     if (kind !== null && !engine.isUnlocked(kind)) {
       const r = engine.canPlace(kind, -1, -1);
       this.cb.onToast(`${BUILDINGS[kind].name}: ${r.ok ? '잠김' : r.reason}`);

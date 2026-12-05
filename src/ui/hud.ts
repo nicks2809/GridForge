@@ -1,14 +1,37 @@
-import { BUILDINGS, CHEST_CAPACITY, ITEMS, ITEM_IDS, RECIPES, RESEARCH, RESEARCH_IDS, TPS, isMachineKind, isMinerKind, recipesFor } from '../sim/registry';
+import {
+  BUILDINGS,
+  CHEST_CAPACITY,
+  DRONE_ENERGY_MAX,
+  GATE_CONST_MAX,
+  GATE_OPS,
+  GATE_OP_LABELS,
+  ITEMS,
+  ITEM_IDS,
+  RECIPES,
+  RESEARCH,
+  RESEARCH_IDS,
+  TPS,
+  WIRE_COST,
+  isMachineKind,
+  isMinerKind,
+  recipesFor,
+} from '../sim/registry';
 import { MACHINE_STATUS_LABELS, MachineStatus, deliveryHistory, deliveryRatePerMinute, stackTotal } from '../sim/production';
 import { formatCost, researchFraction, researchStatus } from '../sim/research';
+import { totalRemaining } from '../sim/deposits';
+import { sensorReads } from '../sim/signals';
 import type { ResearchStatus } from '../sim/research';
 import type { SimulationEngine } from '../sim/engine';
 import type { CommandHistory } from '../sim/history';
-import type { BuildingEntity, ItemId, ItemStacks, RecipeId, ResearchId } from '../sim/types';
+import type { BuildingConfig, BuildingEntity, ControlMode, GateOp, ItemId, ItemStacks, RecipeId, ResearchId, ResourceType } from '../sim/types';
 import { TOOL_ORDER, toolBuildingKind, toolKeyLabel, toolMatches } from '../input/controller';
 import type { InteractionState, ToolId } from '../input/controller';
 
 export const SPEEDS: readonly number[] = [1, 2, 4];
+/** 새 맵 크기 선택지 */
+export const MAP_SIZES: readonly number[] = [64, 128];
+const EXPLORE_RESOURCES: readonly ResourceType[] = ['iron_ore', 'copper_ore', 'coal'];
+const CONTROL_LABELS: readonly string[] = ['신호 무관', '신호 > 0일 때 가동', '신호 = 0일 때 가동'];
 
 const DIR_NAMES = ['북', '동', '남', '서'];
 const TOOL_LABELS: Record<ToolId, string> = {
@@ -23,6 +46,12 @@ const TOOL_LABELS: Record<ToolId, string> = {
   electric_assembler: BUILDINGS.electric_assembler.name,
   generator: '발전기',
   pole: BUILDINGS.pole.name,
+  wire: '신호선',
+  belt_sensor: '센서',
+  logic_gate: '게이트',
+  drone_port: '드론 포트',
+  provider_chest: '공급 상자',
+  requester_chest: '요청 상자',
   blueprint: '청사진',
   remove: '철거',
 };
@@ -38,6 +67,12 @@ const TOOL_SWATCH: Record<ToolId, string> = {
   electric_assembler: '#7fd1ff',
   generator: '#c95b3c',
   pole: '#b8a07a',
+  wire: '#6effaa',
+  belt_sensor: '#5dd6a0',
+  logic_gate: '#9fd3ff',
+  drone_port: '#c8ccff',
+  provider_chest: '#ff8f6b',
+  requester_chest: '#7fb2ff',
   blueprint: '#6ec6ff',
   remove: '#ff6b6b',
 };
@@ -53,8 +88,14 @@ const TOOL_TITLES: Record<ToolId, string> = {
   electric_assembler: BUILDINGS.electric_assembler.description,
   generator: BUILDINGS.generator.description,
   pole: BUILDINGS.pole.description,
+  wire: '드래그로 신호선을 칠합니다(건물 아래에도 가능). 우클릭 드래그 = 신호선 철거. 4방향 인접 칸이 하나의 네트워크.',
+  belt_sensor: BUILDINGS.belt_sensor.description,
+  logic_gate: BUILDINGS.logic_gate.description,
+  drone_port: BUILDINGS.drone_port.description,
+  provider_chest: BUILDINGS.provider_chest.description,
+  requester_chest: BUILDINGS.requester_chest.description,
   blueprint: '드래그로 영역을 선택해 복사합니다. 이후 클릭으로 붙여넣기, R 회전, Esc/우클릭 취소.',
-  remove: '드래그로 연속 철거(우클릭도 가능). 진행 모드에서는 건설 비용을 환불합니다.',
+  remove: '드래그로 연속 철거(우클릭도 가능). 빈 칸의 신호선도 철거합니다. 진행 모드에서는 건설 비용을 환불합니다.',
 };
 const RESEARCH_STATUS_LABELS: Record<ResearchStatus, string> = {
   done: '완료',
@@ -71,10 +112,13 @@ export interface HudCallbacks {
   onTool(tool: ToolId): void;
   onTogglePause(): void;
   onSpeed(speed: number): void;
-  onNewMap(seed: number | null): void;
+  onNewMap(seed: number | null, size: number): void;
   onSave(): void;
   onReset(): void;
   onRecipe(recipe: RecipeId | null): void;
+  onConfigure(patch: BuildingConfig): void;
+  onExplore(resource: ResourceType): void;
+  onToggleMute(): void;
   onRotateSelected(): void;
   onRemoveSelected(): void;
   onUndo(): void;
@@ -154,6 +198,14 @@ export class Hud {
   private readonly bottleneckSummary = must<HTMLElement>('bottleneck-summary');
   private readonly researchRows = new Map<ResearchId, ResearchRow>();
   private readonly researchNote = must<HTMLElement>('research-note');
+  private readonly mapSize = must<HTMLSelectElement>('map-size');
+  private readonly muteBtn = must<HTMLButtonElement>('btn-mute');
+  private readonly inspConfig = must<HTMLElement>('insp-config');
+  private readonly exploreRows = new Map<ResourceType, { btn: HTMLButtonElement; left: HTMLElement }>();
+  private configKey = '';
+  private inspBottom = '';
+  /** 상단 바 높이(줄바꿈 포함) → 좌우 패널 시작 위치(--hud-top) 동기화 */
+  private readonly topbarRo: ResizeObserver;
   private readonly cleanups: Array<() => void> = [];
   private readonly histScratch: number[] = [];
   private recipeKey = '';
@@ -161,6 +213,12 @@ export class Hud {
   private toastTimer = 0;
 
   constructor(private readonly cb: HudCallbacks) {
+    const topbar = must<HTMLElement>('topbar');
+    this.topbarRo = new ResizeObserver(() => {
+      const r = topbar.getBoundingClientRect();
+      document.documentElement.style.setProperty('--hud-top', `${Math.round(r.bottom + 8)}px`);
+    });
+    this.topbarRo.observe(topbar);
     this.on(this.pauseBtn, 'click', () => cb.onTogglePause());
 
     const speedGroup = must<HTMLElement>('speed-group');
@@ -175,8 +233,28 @@ export class Hud {
     this.on(must('btn-newmap'), 'click', () => {
       const raw = this.seedInput.value.trim();
       const n = raw === '' ? null : Number(raw);
-      cb.onNewMap(n !== null && Number.isFinite(n) ? Math.floor(Math.abs(n)) : null);
+      cb.onNewMap(n !== null && Number.isFinite(n) ? Math.floor(Math.abs(n)) : null, Number(this.mapSize.value) || 64);
     });
+    for (const size of MAP_SIZES) {
+      const opt = el('option', undefined, `${size}×${size}`);
+      opt.value = String(size);
+      this.mapSize.appendChild(opt);
+    }
+    this.on(this.muteBtn, 'click', () => cb.onToggleMute());
+    const explore = must<HTMLElement>('explore-list');
+    for (const res of EXPLORE_RESOURCES) {
+      const row = el('div', 'explore-row');
+      const name = el('span', 'explore-name');
+      const dot = el('span', 'dot');
+      dot.style.background = ITEMS[res].color;
+      name.append(dot, document.createTextNode(ITEMS[res].name));
+      const left = el('span', 'mono small muted', '-');
+      const btn = el('button', 'btn small', '탐사');
+      this.on(btn, 'click', () => cb.onExplore(res));
+      row.append(name, left, btn);
+      explore.appendChild(row);
+      this.exploreRows.set(res, { btn, left });
+    }
     this.on(must('btn-save'), 'click', () => cb.onSave());
     this.on(must('btn-reset'), 'click', () => cb.onReset());
     this.on(this.undoBtn, 'click', () => cb.onUndo());
@@ -269,11 +347,21 @@ export class Hud {
   dispose(): void {
     for (const c of this.cleanups) c();
     this.cleanups.length = 0;
+    this.topbarRo.disconnect();
     window.clearTimeout(this.toastTimer);
   }
 
   setSeed(seed: number): void {
     this.seedInput.value = String(seed);
+  }
+
+  setMapSize(size: number): void {
+    this.mapSize.value = String(size);
+  }
+
+  setMuted(muted: boolean): void {
+    this.muteBtn.textContent = muted ? '🔇 소리 끔' : '🔊 소리';
+    this.muteBtn.classList.toggle('active', !muted);
   }
 
   toast(message: string, ms = 1800): void {
@@ -312,12 +400,39 @@ export class Hud {
     this.updateBottlenecks(engine);
     this.updatePower(engine);
     this.updateResearch(engine);
+    this.updateExplore(engine);
     this.updateInspector(engine, state);
+  }
+
+  private updateExplore(engine: SimulationEngine): void {
+    for (const res of EXPLORE_RESOURCES) {
+      const row = this.exploreRows.get(res)!;
+      const left = totalRemaining(engine.world, res);
+      row.left.textContent = left >= 10000 ? `${(left / 1000).toFixed(0)}k` : String(left);
+      const cost = engine.explorationCost(res);
+      const free = Object.keys(cost).length === 0;
+      const shortage = engine.shortageOf(cost);
+      row.btn.disabled = shortage !== null;
+      row.btn.textContent = free ? '탐사(무료)' : '탐사';
+      const title = `새 ${ITEMS[res].name} 패치 탐사 — 비용: ${engine.sandbox ? '무료(샌드박스)' : formatCost(cost)}${shortage ? `\n${shortage}` : ''}`;
+      if (row.btn.title !== title) row.btn.title = title;
+    }
   }
 
   private updateToolbar(engine: SimulationEngine, state: InteractionState): void {
     for (const [tool, b] of this.toolBtns) {
       b.classList.toggle('active', toolMatches(state.tool, tool));
+      if (tool === 'wire') {
+        const locked = !engine.isWireUnlocked();
+        const poor = !locked && !engine.canAfford(WIRE_COST);
+        b.classList.toggle('locked', locked);
+        b.classList.toggle('poor', poor);
+        let title = TOOL_TITLES.wire;
+        if (!engine.sandbox) title += `\n비용: ${formatCost(WIRE_COST)} / 칸`;
+        if (locked) title += `\n🔒 연구 필요: ${RESEARCH.circuit_network.name}`;
+        if (b.title !== title) b.title = title;
+        continue;
+      }
       const kind = toolBuildingKind(tool);
       if (kind === null) continue;
       const locked = !engine.isUnlocked(kind);
@@ -414,6 +529,7 @@ export class Hud {
     let blocked = 0;
     let starved = 0;
     let energy = 0;
+    let signal = 0;
     let other = 0;
     for (const b of engine.world.buildingList) {
       if (!isMinerKind(b.kind) && !isMachineKind(b.kind)) continue;
@@ -422,11 +538,14 @@ export class Hud {
       if (code === MachineStatus.OUTPUT_BLOCKED) blocked++;
       else if (code === MachineStatus.INPUT_STARVED) starved++;
       else if (code === MachineStatus.NO_POWER || code === MachineStatus.NO_FUEL) energy++;
+      else if (code === MachineStatus.DISABLED) signal++;
       else other++;
     }
-    const total = blocked + starved + energy + other;
+    const total = blocked + starved + energy + signal + other;
     this.bottleneckSummary.textContent =
-      total === 0 ? '대기 중인 설비 없음' : `출력 막힘 ${blocked} · 입력 부족 ${starved} · 전력/연료 ${energy}${other ? ` · 기타 ${other}` : ''}`;
+      total === 0
+        ? '대기 중인 설비 없음'
+        : `출력 막힘 ${blocked} · 입력 부족 ${starved} · 전력/연료 ${energy}${signal ? ` · 신호 정지 ${signal}` : ''}${other ? ` · 기타 ${other}` : ''}`;
   }
 
   private updatePower(engine: SimulationEngine): void {
@@ -472,6 +591,8 @@ export class Hud {
     if (!b) {
       this.inspector.hidden = true;
       this.recipeKey = '';
+      this.configKey = '';
+      this.syncInspectorBottom();
       return;
     }
     this.inspector.hidden = false;
@@ -485,7 +606,22 @@ export class Hud {
     }
     must<HTMLButtonElement>('insp-rotate').disabled = !spec.rotatable;
     must<HTMLButtonElement>('insp-remove').disabled = !spec.removable;
+    this.updateConfig(engine, b);
+    this.updateRecipes(engine, b);
+    this.syncInspectorBottom();
+  }
 
+  /** 연구 패널이 인스펙터와 겹치지 않도록 인스펙터 하단(또는 상단 바 아래) 위치를 CSS 변수로 전달 */
+  private syncInspectorBottom(): void {
+    const bottom = this.inspector.hidden ? must<HTMLElement>('topbar').getBoundingClientRect().bottom : this.inspector.getBoundingClientRect().bottom;
+    const v = `${Math.round(bottom)}px`;
+    if (v !== this.inspBottom) {
+      this.inspBottom = v;
+      document.documentElement.style.setProperty('--insp-bottom', v);
+    }
+  }
+
+  private updateRecipes(engine: SimulationEngine, b: BuildingEntity): void {
     const key = `${b.id}:${b.recipe ?? ''}:${engine.world.research.completed.length}:${engine.sandbox}`;
     if (key === this.recipeKey) return;
     this.recipeKey = key;
@@ -506,6 +642,70 @@ export class Hud {
       btn.title = lock ?? `${formatCost(r.inputs)} → ${formatCost(r.outputs)} (${r.ticks}틱)`;
       btn.addEventListener('click', () => this.cb.onRecipe(r.id));
       this.inspRecipes.appendChild(btn);
+    }
+  }
+
+  /** 설정 컨트롤(설정값이 바뀔 때만 DOM 재구성 → 사용자 조작 중 포커스 유지) */
+  private updateConfig(engine: SimulationEngine, b: BuildingEntity): void {
+    const cfg = engine.configOf(b);
+    const key = `${b.id}:${JSON.stringify(cfg)}`;
+    if (key === this.configKey) return;
+    this.configKey = key;
+    const box = this.inspConfig;
+    box.textContent = '';
+    const field = (label: string, control: HTMLElement): void => {
+      const row = el('label', 'cfg-row');
+      row.append(el('span', 'k', label), control);
+      box.appendChild(row);
+    };
+    if (cfg.filter !== undefined) {
+      const sel = el('select', 'cfg-input');
+      const none = el('option', undefined, b.kind === 'belt_sensor' ? '(전체)' : '(미지정)');
+      none.value = '';
+      sel.appendChild(none);
+      for (const id of ITEM_IDS) {
+        const opt = el('option', undefined, ITEMS[id].name);
+        opt.value = id;
+        sel.appendChild(opt);
+      }
+      sel.value = cfg.filter ?? '';
+      sel.addEventListener('change', () => this.cb.onConfigure({ filter: sel.value === '' ? null : (sel.value as ItemId) }));
+      field(b.kind === 'belt_sensor' ? '감지 아이템' : '요청 아이템', sel);
+    }
+    if (cfg.gateOp !== undefined) {
+      const sel = el('select', 'cfg-input');
+      for (const op of GATE_OPS) {
+        const opt = el('option', undefined, GATE_OP_LABELS[op]);
+        opt.value = op;
+        sel.appendChild(opt);
+      }
+      sel.value = cfg.gateOp;
+      sel.addEventListener('change', () => this.cb.onConfigure({ gateOp: sel.value as GateOp }));
+      field('연산', sel);
+    }
+    if (cfg.amount !== undefined) {
+      const input = el('input', 'cfg-input');
+      input.type = 'number';
+      input.min = '0';
+      input.max = String(b.kind === 'requester_chest' ? CHEST_CAPACITY : GATE_CONST_MAX);
+      input.step = '1';
+      input.value = String(cfg.amount);
+      input.addEventListener('change', () => {
+        const n = Math.floor(Number(input.value));
+        if (Number.isFinite(n)) this.cb.onConfigure({ amount: n });
+      });
+      field(b.kind === 'requester_chest' ? '요청 수량' : '비교 상수 K', input);
+    }
+    if (cfg.control !== undefined) {
+      const sel = el('select', 'cfg-input');
+      CONTROL_LABELS.forEach((label, i) => {
+        const opt = el('option', undefined, label);
+        opt.value = String(i);
+        sel.appendChild(opt);
+      });
+      sel.value = String(cfg.control);
+      sel.addEventListener('change', () => this.cb.onConfigure({ control: Number(sel.value) as ControlMode }));
+      field('신호 제어', sel);
     }
   }
 
@@ -537,6 +737,44 @@ export class Hud {
         rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
         if (b.kind === 'splitter') rows.push(['다음 출력', b.splitterToggle === 0 ? '좌측' : '우측']);
         break;
+      case 'belt_sensor':
+        rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
+        rows.push(['판독', sensorReads(b) ? '1 (감지)' : '0']);
+        break;
+      case 'logic_gate': {
+        const net = (x: number, y: number) => (engine.signals.networkAt(x, y) >= 0 ? String(engine.signalAt(x, y)) : '미연결');
+        const l = (b.dir + 3) & 3;
+        const r = (b.dir + 1) & 3;
+        const DXS = [0, 1, 0, -1];
+        const DYS = [-1, 0, 1, 0];
+        rows.push(['입력 A(좌)', net(b.x + DXS[l]!, b.y + DYS[l]!)]);
+        rows.push(['입력 B(우)', net(b.x + DXS[r]!, b.y + DYS[r]!)]);
+        rows.push(['출력(정면)', `${b.signal} → ${net(b.x + DXS[b.dir]!, b.y + DYS[b.dir]!)}`]);
+        break;
+      }
+      case 'drone_port': {
+        let docked = 0;
+        let flying = 0;
+        let energy = 0;
+        let count = 0;
+        for (const d of engine.world.drones) {
+          if (d.port !== b.id) continue;
+          count++;
+          energy += d.energy;
+          if (d.phase === 0) docked++;
+          else flying++;
+        }
+        rows.push(['드론', `${count}기 (대기 ${docked} · 비행 ${flying})`]);
+        rows.push(['평균 에너지', count ? `${Math.round((energy / count / DRONE_ENERGY_MAX) * 100)}%` : '-']);
+        this.powerRows(engine, b, rows);
+        break;
+      }
+      case 'provider_chest':
+      case 'requester_chest':
+        rows.push(['보관', `${stackTotal(b.output)} / ${CHEST_CAPACITY}`]);
+        rows.push(['내용', formatStacks(b.output)]);
+        if (b.kind === 'requester_chest') rows.push(['요청', b.filter ? `${ITEMS[b.filter].name} ${b.amount}개` : '미지정']);
+        break;
       case 'tunnel_in':
       case 'tunnel_out': {
         rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
@@ -550,8 +788,9 @@ export class Hud {
         break;
       case 'miner':
       case 'electric_miner': {
-        const res = engine.resourceAt(b.x, b.y);
-        rows.push(['자원', res ? ITEMS[res].name : '없음']);
+        const dep = engine.depositAt(b.x, b.y);
+        rows.push(['자원', dep ? ITEMS[dep.resource].name : '없음']);
+        if (dep) rows.push(['매장량', engine.sandbox ? `${dep.remaining} / ${dep.capacity} (샌드박스 무한)` : `${dep.remaining} / ${dep.capacity}`]);
         rows.push(['상태', this.statusText(engine, b)]);
         rows.push(['출력', formatStacks(b.output)]);
         if (b.kind === 'electric_miner') this.powerRows(engine, b, rows);
@@ -591,6 +830,11 @@ export class Hud {
         break;
       }
     }
+    if (engine.hasWire(b.x, b.y) || b.control !== 0) {
+      const net = engine.signals.networkAt(b.x, b.y);
+      rows.push(['신호선', net >= 0 ? `네트워크 #${net} · 값 ${engine.signalAt(b.x, b.y)}` : b.kind === 'logic_gate' ? '절연(게이트 칸)' : '없음']);
+    }
+    if (b.control !== 0) rows.push(['신호 제어', engine.world.signalOff[b.y * engine.world.width + b.x] === 1 ? '정지' : '가동']);
     if (!engine.sandbox && BUILDINGS[b.kind].removable) rows.push(['철거 환불', formatCost(engine.costOf(b.kind))]);
     return rows;
   }

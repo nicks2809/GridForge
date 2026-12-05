@@ -3,7 +3,7 @@
  * 핫루프 객체 생성을 피하기 위해 좌표 변환 결과는 호출자가 넘긴 out 객체에 기록한다.
  */
 export const BASE_TILE_PX = 28;
-export const MIN_ZOOM = 0.4;
+export const MIN_ZOOM = 0.25;
 export const MAX_ZOOM = 3.0;
 
 export interface MutablePoint {
@@ -19,11 +19,18 @@ export class Camera {
   viewH = 1;
 
   constructor(
-    private readonly worldW: number,
-    private readonly worldH: number,
+    private worldW: number,
+    private worldH: number,
   ) {
     this.x = worldW / 2;
     this.y = worldH / 2;
+  }
+
+  /** 새 맵 크기 반영(맵 크기 옵션 변경 시) */
+  setWorldSize(w: number, h: number): void {
+    this.worldW = w;
+    this.worldH = h;
+    this.clamp();
   }
 
   /** 타일당 CSS 픽셀 */

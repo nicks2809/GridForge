@@ -1,6 +1,8 @@
 import {
   BELT_SPEED,
   BUILDINGS,
+  DRONE_LAUNCH_ENERGY,
+  DRONE_PORT_RANGE,
   ITEMS,
   POLE_SUPPLY_RADIUS,
   RESOURCE_BY_CODE,
@@ -11,6 +13,7 @@ import {
   isTransportKind,
 } from '../sim/registry';
 import { MachineStatus } from '../sim/production';
+import { sensorReads } from '../sim/signals';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
 import type { InteractionState, Tool } from '../input/controller';
@@ -70,7 +73,65 @@ const COLORS = {
   badgeStarved: '#ffd34d',
   badgeEnergy: '#c77dff',
   badgeOther: '#9aa4b2',
+  badgeSignal: '#4dd0e1',
+  sensor: '#2e6b5e',
+  sensorLamp: '#5dff9d',
+  lampOff: '#1d3a33',
+  gate: '#283a4f',
+  gateMark: '#9fd3ff',
+  port: '#3b3f5c',
+  portPad: '#c8ccff',
+  provider: '#7a3b32',
+  providerBand: '#ff8f6b',
+  requester: '#2f4f7a',
+  requesterBand: '#7fb2ff',
+  wireOff: 'rgba(80,180,160,0.55)',
+  wireOn: 'rgba(110,255,170,0.95)',
+  drone: '#e8ecff',
+  droneLow: '#ff8a8a',
+  rotor: 'rgba(200,210,255,0.55)',
+  portRange: 'rgba(160,170,255,0.07)',
+  portRangeEdge: 'rgba(160,170,255,0.4)',
+  depleted: 'rgba(13,16,21,0.55)',
+  ctlOn: '#5dff9d',
+  ctlOff: '#ff5d5d',
 } as const;
+
+/** 드론 포트 서비스 반경 오버레이를 보여 줄 도구 */
+function showsPortRange(tool: Tool): boolean {
+  return tool === 'drone_port' || tool === 'provider_chest' || tool === 'requester_chest';
+}
+
+/** 저배율(타일당 CSS 픽셀) 기준: 이보다 작으면 단순 도형(종류별 일괄 사각형)으로 그린다(대형 맵 성능) */
+const LOD_SCALE = 16;
+
+/** 저배율 단순 도형 색 */
+const SIMPLE_COLORS: Readonly<Record<BuildingKind, string>> = {
+  belt: '#5a5236',
+  belt_sensor: '#2e6b5e',
+  splitter: '#3b6a8f',
+  tunnel_in: '#5c4a24',
+  tunnel_out: '#5c4a24',
+  miner: '#8a7650',
+  electric_miner: '#a8964d',
+  furnace: '#8a4a3a',
+  assembler: '#4a6f92',
+  electric_assembler: '#3f7f98',
+  chest: '#8b6a3e',
+  generator: '#9a4a36',
+  pole: '#b8a07a',
+  logic_gate: '#4a6a8f',
+  drone_port: '#6a6fa0',
+  provider_chest: '#a5503f',
+  requester_chest: '#456fa8',
+  hub: '#1f5e57',
+};
+const SIMPLE_KINDS = Object.keys(SIMPLE_COLORS) as BuildingKind[];
+
+/** 벨트형 노드가 화면 범위 안인지(일괄 경로용) */
+function beltVisible(b: BuildingEntity, x0: number, y0: number, x1: number, y1: number): boolean {
+  return (b.kind === 'belt' || b.kind === 'belt_sensor') && b.x >= x0 - 1 && b.x <= x1 && b.y >= y0 - 1 && b.y <= y1;
+}
 
 /** 전신주 공급 영역 오버레이를 보여 줄 도구 */
 function showsSupplyArea(tool: Tool): boolean {
@@ -166,26 +227,45 @@ export class Renderer {
     ctx.fillStyle = COLORS.ground;
     ctx.fillRect(0, 0, world.width, world.height);
 
-    // 자원 타일
-    for (let y = y0; y <= y1; y++) {
-      for (let x = x0; x <= x1; x++) {
-        const code = world.resources[y * world.width + x] ?? 0;
-        const pal = RESOURCE_COLORS[code];
-        if (!pal) continue;
-        ctx.fillStyle = pal[0];
-        ctx.fillRect(x, y, 1, 1);
-        const h = hash2(x, y);
-        ctx.fillStyle = pal[1];
-        for (let k = 0; k < 3; k++) {
-          const hx = ((h >>> (k * 8)) & 0xff) / 255;
-          const hy = ((h >>> (k * 8 + 4)) & 0xff) / 255;
-          const r = 0.07 + ((h >>> (k * 5)) & 3) * 0.025;
-          ctx.beginPath();
-          ctx.arc(x + 0.18 + hx * 0.64, y + 0.18 + hy * 0.64, r, 0, Math.PI * 2);
-          ctx.fill();
+    // 자원 타일: 자원 종류별 일괄 경로(바탕 → 자갈 → 고갈 음영), 저배율에서는 자갈 생략
+    const detail = s >= LOD_SCALE;
+    for (let code = 1; code < RESOURCE_COLORS.length; code++) {
+      const pal = RESOURCE_COLORS[code]!;
+      ctx.fillStyle = pal[0];
+      ctx.beginPath();
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) if (world.resources[y * world.width + x] === code) ctx.rect(x, y, 1, 1);
+      }
+      ctx.fill();
+      if (!detail) continue;
+      ctx.fillStyle = pal[1];
+      ctx.beginPath();
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          if (world.resources[y * world.width + x] !== code) continue;
+          const h = hash2(x, y);
+          for (let k = 0; k < 3; k++) {
+            const hx = ((h >>> (k * 8)) & 0xff) / 255;
+            const hy = ((h >>> (k * 8 + 4)) & 0xff) / 255;
+            const r = 0.07 + ((h >>> (k * 5)) & 3) * 0.025;
+            const cx = x + 0.18 + hx * 0.64;
+            const cy = y + 0.18 + hy * 0.64;
+            ctx.moveTo(cx + r, cy);
+            ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          }
         }
       }
+      ctx.fill();
     }
+    ctx.fillStyle = COLORS.depleted;
+    ctx.beginPath();
+    for (let y = y0; y <= y1; y++) {
+      for (let x = x0; x <= x1; x++) {
+        const idx = y * world.width + x;
+        if (world.resources[idx] !== 0 && world.mined[idx]! >= world.depositCap[idx]!) ctx.rect(x, y, 1, 1);
+      }
+    }
+    ctx.fill();
 
     // 격자
     if (s >= 12) {
@@ -227,13 +307,35 @@ export class Renderer {
       }
     }
 
-    // 건물
+    // 드론 포트 서비스 반경(드론 관련 도구 또는 포트 선택 시)
+    if (showsPortRange(ui.tool) || (selected !== null && selected.kind === 'drone_port')) {
+      const r = DRONE_PORT_RANGE;
+      const size = r * 2 + 1;
+      ctx.fillStyle = COLORS.portRange;
+      ctx.strokeStyle = COLORS.portRangeEdge;
+      ctx.lineWidth = px;
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (b.kind !== 'drone_port') continue;
+        ctx.fillRect(b.x - r, b.y - r, size, size);
+        ctx.strokeRect(b.x - r, b.y - r, size, size);
+      }
+      if (ui.tool === 'drone_port' && ui.hoverInside) ctx.strokeRect(ui.hoverX - r, ui.hoverY - r, size, size);
+    }
+
+    // 건물(상세: 벨트는 일괄 경로 → 나머지 개별 / 저배율: 종류별 일괄 사각형)
     const t = world.tick + alpha;
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      const spec = BUILDINGS[b.kind];
-      if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
-      this.drawBuilding(engine, b, t, px, ui.showBottlenecks);
+    if (detail) {
+      this.drawBeltsBatch(list, x0, y0, x1, y1, t, px);
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (b.kind === 'belt' && b.control === 0) continue;
+        const spec = BUILDINGS[b.kind];
+        if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
+        this.drawBuilding(engine, b, t, px, ui.showBottlenecks);
+      }
+    } else {
+      this.drawSimpleBatch(list, x0, y0, x1, y1);
     }
 
     // 지하 벨트 연결 표시(입구 → 출구 점선)
@@ -252,8 +354,8 @@ export class Renderer {
     ctx.stroke();
     ctx.setLineDash(this.noDash);
 
-    // 운송 중 아이템(보간)
-    for (let i = 0; i < list.length; i++) {
+    // 운송 중 아이템(보간, 극저배율에서는 생략)
+    for (let i = 0; i < list.length && s >= 6; i++) {
       const b = list[i]!;
       if (b.item === null || !isTransportKind(b.kind)) continue;
       if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
@@ -278,6 +380,20 @@ export class Renderer {
         ctx.lineTo(c.x + 0.5, c.y + 0.3);
       }
       ctx.stroke();
+    }
+
+    // 신호선 오버레이(건물 위, 값 > 0 네트워크는 밝게)
+    if (engine.signals.wireTiles > 0) this.drawWires(engine, x0, y0, x1, y1, ui.tool === 'wire');
+
+    // 드론(직전 틱 → 현재 틱 위치 보간)
+    const drones = world.drones;
+    for (let i = 0; i < drones.length; i++) {
+      const d = drones[i]!;
+      if (d.phase === 0) continue; // 대기 드론은 포트 도형에 표시
+      const dx = d.px + (d.x - d.px) * alpha;
+      const dy = d.py + (d.y - d.py) * alpha;
+      if (dx < x0 - 1 || dx > x1 + 2 || dy < y0 - 1 || dy > y1 + 2) continue;
+      this.drawDrone(dx, dy, d.energy < DRONE_LAUNCH_ENERGY * 0.5, d.phase === 2 ? d.item : null, t, px);
     }
 
     // 선택 강조
@@ -339,6 +455,13 @@ export class Renderer {
         ctx.strokeStyle = COLORS.blueprint;
         ctx.lineWidth = 2 * px;
         ctx.strokeRect(hx + 0.04, hy + 0.04, 0.92, 0.92);
+      } else if (ui.tool === 'wire') {
+        const ok = engine.hasWire(hx, hy) || engine.canPlaceWire(hx, hy).ok;
+        ctx.fillStyle = ok ? COLORS.ghostOk : COLORS.ghostBad;
+        ctx.fillRect(hx + 0.3, hy + 0.3, 0.4, 0.4);
+        ctx.strokeStyle = COLORS.wireOn;
+        ctx.lineWidth = 1.5 * px;
+        ctx.strokeRect(hx + 0.04, hy + 0.04, 0.92, 0.92);
       } else if (ui.tool !== null) {
         const ok = engine.canPlace(ui.tool, hx, hy).ok;
         ctx.globalAlpha = 0.6;
@@ -372,13 +495,43 @@ export class Renderer {
   }
 
   private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number, bottlenecks: boolean): void {
-    this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
+    // 벨트·벨트 센서 바탕은 drawBeltsBatch가 이미 그렸다
+    if (b.kind === 'belt_sensor') this.drawSensorRing(b.x, b.y);
+    else if (b.kind !== 'belt') this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
+    const ctx = this.ctx;
     if (isOutputKind(b.kind)) {
       this.drawArrow(b.x, b.y, b.dir, px);
-      if (!b.active && b.kind !== 'chest') {
-        this.ctx.fillStyle = COLORS.idle;
-        this.ctx.fillRect(b.x + 0.08, b.y + 0.08, 0.84, 0.84);
+      if (!b.active && b.kind !== 'chest' && b.kind !== 'requester_chest') {
+        ctx.fillStyle = COLORS.idle;
+        ctx.fillRect(b.x + 0.08, b.y + 0.08, 0.84, 0.84);
       }
+    }
+    switch (b.kind) {
+      case 'belt_sensor':
+        this.drawLamp(b.x + 0.5, b.y + 0.5, sensorReads(b));
+        break;
+      case 'logic_gate':
+        this.drawLamp(b.x + 0.5, b.y + 0.2, b.signal > 0);
+        break;
+      case 'drone_port': {
+        // 대기 드론 수(패드 위 점)
+        let docked = 0;
+        const ds = engine.world.drones;
+        for (let i = 0; i < ds.length; i++) if (ds[i]!.port === b.id && ds[i]!.phase === 0) docked++;
+        ctx.fillStyle = COLORS.drone;
+        for (let k = 0; k < docked && k < 4; k++) ctx.fillRect(b.x + 0.2 + k * 0.17, b.y + 0.76, 0.1, 0.1);
+        break;
+      }
+      default:
+        break;
+    }
+    if (b.control !== 0) {
+      // 신호 제어 표시(우하단 사각): 초록 = 가동, 빨강 = 정지
+      ctx.fillStyle = engine.world.signalOff[b.y * engine.world.width + b.x] === 1 ? COLORS.ctlOff : COLORS.ctlOn;
+      ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+      ctx.lineWidth = Math.max(px, 0.03);
+      ctx.fillRect(b.x + 0.7, b.y + 0.7, 0.2, 0.2);
+      ctx.strokeRect(b.x + 0.7, b.y + 0.7, 0.2, 0.2);
     }
     if (isPowerConsumer(b.kind)) {
       const s = engine.power.satisfactionOf(b);
@@ -390,7 +543,164 @@ export class Renderer {
     }
   }
 
-  /** 병목 배지(좌상단 원): 출력 막힘 빨강 · 입력 부족 노랑 · 전력/연료 없음 보라 · 기타 회색 */
+  /**
+   * 보이는 벨트·벨트 센서 바탕을 일괄 경로 3개(바탕·테두리·쉐브론)로 그린다.
+   * 개별 save/rotate/clip을 피해 대형 공장에서도 래스터 비용을 낮춘다(타일 경계를 넘는 쉐브론은 생략).
+   */
+  private drawBeltsBatch(list: readonly BuildingEntity[], x0: number, y0: number, x1: number, y1: number, t: number, px: number): void {
+    const ctx = this.ctx;
+    ctx.fillStyle = COLORS.beltBase;
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      if (beltVisible(b, x0, y0, x1, y1)) ctx.rect(b.x + 0.06, b.y + 0.06, 0.88, 0.88);
+    }
+    ctx.fill();
+    ctx.fillStyle = COLORS.beltEdge;
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      if (!beltVisible(b, x0, y0, x1, y1)) continue;
+      if ((b.dir & 1) === 0) {
+        ctx.rect(b.x + 0.06, b.y, 0.08, 1);
+        ctx.rect(b.x + 0.86, b.y, 0.08, 1);
+      } else {
+        ctx.rect(b.x, b.y + 0.06, 1, 0.08);
+        ctx.rect(b.x, b.y + 0.86, 1, 0.08);
+      }
+    }
+    ctx.fill();
+    // 쉐브론: 로컬 좌표(진행 방향 = -y)를 방향별 회전 후 경로에 추가
+    const phase = (t * BELT_SPEED) % 0.5;
+    ctx.strokeStyle = COLORS.beltChevron;
+    ctx.lineWidth = Math.max(px * 1.5, 0.06);
+    ctx.globalAlpha = 0.55;
+    ctx.beginPath();
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      if (!beltVisible(b, x0, y0, x1, y1)) continue;
+      const cx = b.x + 0.5;
+      const cy = b.y + 0.5;
+      for (let k = 0; k < 3; k++) {
+        const yy = 0.75 - k * 0.5 - phase;
+        if (yy - 0.06 < -0.44 || yy + 0.1 > 0.44) continue;
+        this.chevronPoint(cx, cy, b.dir, -0.2, yy + 0.1, true);
+        this.chevronPoint(cx, cy, b.dir, 0, yy - 0.06, false);
+        this.chevronPoint(cx, cy, b.dir, 0.2, yy + 0.1, false);
+      }
+    }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  /** 로컬 (lx, ly)를 방향 dir(90° 단위 시계 방향)으로 회전해 경로에 추가 */
+  private chevronPoint(cx: number, cy: number, dir: Direction, lx: number, ly: number, move: boolean): void {
+    let wx = lx;
+    let wy = ly;
+    if (dir === 1) {
+      wx = -ly;
+      wy = lx;
+    } else if (dir === 2) {
+      wx = -lx;
+      wy = -ly;
+    } else if (dir === 3) {
+      wx = ly;
+      wy = -lx;
+    }
+    if (move) this.ctx.moveTo(cx + wx, cy + wy);
+    else this.ctx.lineTo(cx + wx, cy + wy);
+  }
+
+  /** 저배율: 건물 종류별 일괄 사각형 */
+  private drawSimpleBatch(list: readonly BuildingEntity[], x0: number, y0: number, x1: number, y1: number): void {
+    const ctx = this.ctx;
+    for (let k = 0; k < SIMPLE_KINDS.length; k++) {
+      const kind = SIMPLE_KINDS[k]!;
+      ctx.fillStyle = SIMPLE_COLORS[kind];
+      ctx.beginPath();
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (b.kind !== kind) continue;
+        const spec = BUILDINGS[kind];
+        if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
+        ctx.rect(b.x + 0.08, b.y + 0.08, spec.width - 0.16, spec.height - 0.16);
+      }
+      ctx.fill();
+    }
+  }
+
+  private drawSensorRing(x: number, y: number): void {
+    const ctx = this.ctx;
+    ctx.strokeStyle = COLORS.sensor;
+    ctx.lineWidth = 0.08;
+    ctx.beginPath();
+    ctx.arc(x + 0.5, y + 0.5, 0.2, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  /** 신호선: 칸 중심 점 + 우측/하단 인접 신호선과 연결선(켜진 네트워크 → 밝은 색) */
+  private drawWires(engine: SimulationEngine, x0: number, y0: number, x1: number, y1: number, emphasize: boolean): void {
+    const ctx = this.ctx;
+    const w = engine.world;
+    const wires = w.wires;
+    const sig = engine.signals;
+    ctx.lineWidth = emphasize ? 0.14 : 0.07;
+    for (let pass = 0; pass < 2; pass++) {
+      const lit = pass === 1;
+      ctx.strokeStyle = lit ? COLORS.wireOn : COLORS.wireOff;
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.beginPath();
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const idx = y * w.width + x;
+          if (wires[idx] !== 1) continue;
+          if (sig.valueAt(x, y) > 0 !== lit) continue;
+          const net = sig.networkAt(x, y);
+          if (x + 1 < w.width && wires[idx + 1] === 1 && net >= 0 && sig.networkAt(x + 1, y) === net) {
+            ctx.moveTo(x + 0.5, y + 0.5);
+            ctx.lineTo(x + 1.5, y + 0.5);
+          }
+          if (y + 1 < w.height && wires[idx + w.width] === 1 && net >= 0 && sig.networkAt(x, y + 1) === net) {
+            ctx.moveTo(x + 0.5, y + 0.5);
+            ctx.lineTo(x + 0.5, y + 1.5);
+          }
+          ctx.rect(x + 0.42, y + 0.42, 0.16, 0.16);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  /** 표시등(센서 판독·게이트 출력) */
+  private drawLamp(cx: number, cy: number, on: boolean): void {
+    const ctx = this.ctx;
+    ctx.fillStyle = on ? COLORS.sensorLamp : COLORS.lampOff;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 0.1, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  private drawDrone(x: number, y: number, low: boolean, cargo: ItemId | null, t: number, px: number): void {
+    const ctx = this.ctx;
+    const spin = t * 1.3;
+    ctx.fillStyle = COLORS.rotor;
+    for (let k = 0; k < 4; k++) {
+      const a = spin + (k * Math.PI) / 2;
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(k * HALF_PI + Math.PI / 4) * 0.17, y + Math.sin(k * HALF_PI + Math.PI / 4) * 0.17, 0.07 + 0.02 * Math.sin(a), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = low ? COLORS.droneLow : COLORS.drone;
+    ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+    ctx.lineWidth = Math.max(px, 0.03);
+    ctx.beginPath();
+    ctx.arc(x, y, 0.11, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (cargo) this.drawItem(cargo, x, y + 0.2, 0.09, px);
+  }
+
+  /** 배지(좌상단 원): 출력 막힘 빨강 · 입력 부족 노랑 · 전력/연료 없음 보라 · 신호 정지 청록 · 기타 회색 */
   private drawBadge(x: number, y: number, code: number, px: number): void {
     const ctx = this.ctx;
     ctx.fillStyle =
@@ -400,7 +710,9 @@ export class Renderer {
           ? COLORS.badgeStarved
           : code === MachineStatus.NO_POWER || code === MachineStatus.NO_FUEL
             ? COLORS.badgeEnergy
-            : COLORS.badgeOther;
+            : code === MachineStatus.DISABLED
+              ? COLORS.badgeSignal
+              : COLORS.badgeOther;
     ctx.strokeStyle = 'rgba(0,0,0,0.75)';
     ctx.lineWidth = Math.max(px * 1.2, 0.04);
     ctx.beginPath();
@@ -653,6 +965,60 @@ export class Renderer {
         ctx.strokeStyle = COLORS.hubEdge;
         ctx.lineWidth = Math.max(px * 2, 0.06);
         ctx.strokeRect(x + 0.12, y + 0.12, 1.76, 1.76);
+        break;
+      }
+      case 'belt_sensor': {
+        this.drawShape('belt', x, y, dir, t, active, px);
+        this.drawSensorRing(x, y);
+        break;
+      }
+      case 'logic_gate': {
+        ctx.fillStyle = COLORS.gate;
+        ctx.fillRect(x + 0.1, y + 0.1, 0.8, 0.8);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(dir * HALF_PI);
+        // 좌(A)·우(B) 입력 단자, 정면(-y) 출력 단자
+        ctx.fillStyle = COLORS.gateMark;
+        ctx.fillRect(-0.44, -0.06, 0.14, 0.12);
+        ctx.fillRect(0.3, -0.06, 0.14, 0.12);
+        ctx.fillRect(-0.06, -0.46, 0.12, 0.16);
+        ctx.strokeStyle = COLORS.gateMark;
+        ctx.lineWidth = Math.max(px * 1.5, 0.05);
+        ctx.beginPath();
+        ctx.moveTo(-0.22, 0.24);
+        ctx.lineTo(-0.22, -0.02);
+        ctx.quadraticCurveTo(0, -0.3, 0.22, -0.02);
+        ctx.lineTo(0.22, 0.24);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'drone_port': {
+        ctx.fillStyle = COLORS.port;
+        ctx.fillRect(x + 0.06, y + 0.06, 0.88, 0.88);
+        ctx.strokeStyle = COLORS.portPad;
+        ctx.lineWidth = Math.max(px * 1.5, 0.05);
+        ctx.beginPath();
+        ctx.arc(x + 0.5, y + 0.45, 0.28, 0, Math.PI * 2);
+        ctx.moveTo(x + 0.38, y + 0.3);
+        ctx.lineTo(x + 0.38, y + 0.6);
+        ctx.moveTo(x + 0.62, y + 0.3);
+        ctx.lineTo(x + 0.62, y + 0.6);
+        ctx.moveTo(x + 0.38, y + 0.45);
+        ctx.lineTo(x + 0.62, y + 0.45);
+        ctx.stroke();
+        break;
+      }
+      case 'provider_chest':
+      case 'requester_chest': {
+        const prov = kind === 'provider_chest';
+        ctx.fillStyle = prov ? COLORS.provider : COLORS.requester;
+        ctx.fillRect(x + 0.1, y + 0.14, 0.8, 0.72);
+        ctx.fillStyle = prov ? COLORS.providerBand : COLORS.requesterBand;
+        ctx.fillRect(x + 0.1, y + 0.4, 0.8, 0.08);
+        ctx.fillRect(x + 0.45, y + 0.34, 0.1, 0.2);
         break;
       }
     }
