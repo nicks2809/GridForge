@@ -11,12 +11,17 @@ flowchart LR
     input["input/controller.ts"]
     hud["ui/hud.ts (DOM)"]
     render["render/renderer.ts + camera.ts (Canvas2D)"]
+    minimap["render/minimap.ts"]
+    audio["audio/sound.ts (Web Audio)"]
   end
   subgraph Headless["src/sim (DOM 의존성 0)"]
     engine["engine.ts (SimulationEngine)"]
     transport["transport.ts"]
     production["production.ts"]
     power["power.ts (PowerSystem)"]
+    signals["signals.ts (SignalSystem)"]
+    drones["drones.ts (DroneSystem)"]
+    deposits["deposits.ts (매장량·탐사)"]
     economy["economy.ts (허브 재고·건설 비용)"]
     research["research.ts (연구 트리·해금)"]
     history["history.ts (CommandHistory)"]
@@ -29,17 +34,25 @@ flowchart LR
   hud -->|커맨드 API| history
   history -->|커맨드 API| engine
   history --> blueprint
-  hud -->|연구·샌드박스| engine
+  hud -->|연구·샌드박스·탐사| engine
   render -->|읽기 전용| engine
+  minimap -->|읽기 전용| engine
   main --> engine
+  main --> audio
   engine --> transport
   engine --> production
   engine --> power
+  engine --> signals
+  engine --> drones
+  engine --> deposits
   engine --> economy
   engine --> research
   engine --> save
   transport --> production
+  transport --> signals
   power --> production
+  power --> drones
+  production --> deposits
   worldGen --> registry
 ```
 
@@ -47,24 +60,27 @@ flowchart LR
 | 항목 | 값 / 규칙 |
 | :--- | :--- |
 | 틱 속도 | 고정 20 TPS (`TICK_MS = 50`) |
-| 맵 | 64×64, 좌표 원점 좌상단, `x` 우측 증가, `y` 하단 증가 |
+| 맵 | 기본 64×64(`MAP_WIDTH/HEIGHT`), 새 맵 옵션 128×128(`CreateOptions.width/height`, 세이브 검증 상한 256). 좌표 원점 좌상단, `x` 우측 증가, `y` 하단 증가. 추가 자원 패치 수는 면적 비례(64×64 = 10개, 기존 지형 불변) |
 | 방향 | `0=북, 1=동, 2=남, 3=서`, `DX/DY` 테이블 사용 |
 | 점유 | `occupancy[y*width+x] = buildingId` (0 = 빈 타일). 모든 배치/철거는 `SimulationEngine.place/remove` 단일 관문 |
 | 순회 순서 | `world.buildingList`(id 오름차순)만 사용 → 결정론 보장 |
-| 난수 | `mulberry32(seed)`만 사용. 지형은 시드로 재생성(세이브에 미포함) |
-| 허브 | 2×2, 맵 중앙(31,31), 철거·회전 불가, 모든 아이템 수락 |
+| 난수 | `mulberry32(seed)`만 사용. 지형은 시드 + 탐사 기록으로 재생성(세이브에 자원 배열 미포함) |
+| 허브 | 2×2, 맵 중앙(`hubOrigin` = (w/2−1, h/2−1), 64×64에서 (31,31)), 철거·회전 불가, 모든 아이템 수락 |
+| 파생 상태 | `world.depositCap`(타일 용량), `world.signalOff`(이번 틱 신호 정지 타일), 전력망·신호망 구조는 세이브하지 않고 재계산 |
 
 ### 틱 처리 순서 (`SimulationEngine.step`)
 1. `rollStats` — 20틱마다 분당 처리량 링 버퍼, 200틱(10초)마다 10분 이력 링 버퍼 회전
-2. `TransportSolver.advance` — 운송 노드(벨트/분배기/지하 입·출구) 아이템 진행도 += `BELT_SPEED`(1/8)
-3. `TransportSolver.resolveAll` — 진행도 1 도달 아이템 이송(지하 벨트 페어 이송, 합류 라운드로빈 포함)
-4. `PowerSystem.settle` — 전력망(dirty 시 재구성) 수요/공급 정산, 발전기 연소, 망별 만족도 산출
-5. 채굴기/생산 설비 `tick` — 속도 = 기본 속도 × 만족도(비전력 설비는 1), 직후 `idleTicks` 갱신
-6. 채굴기/생산 설비/저장 상자 정면 배출(`pushToFront`, 합류 라운드로빈 포함)
-7. `advanceResearch` — 활성 연구에 허브 재고 투입, 비용 충족 시 완료(`lastCompletedResearch`, 파생 값)
-8. `tick += 1`
+2. `SignalSystem.evaluate` — (dirty 시 재구성) 네트워크 값 = 센서 + 직전 게이트 출력 합 → 제어 건물 `signalOff` 확정 → 게이트 새 출력 저장(다음 틱 반영)
+3. `TransportSolver.advance` — 운송 노드(벨트/벨트 센서/분배기/지하 입·출구) 아이템 진행도 += `BELT_SPEED`(1/8), 신호 정지 노드 제외
+4. `TransportSolver.resolveAll` — 진행도 1 도달 아이템 이송(지하 벨트 페어 이송, 합류 라운드로빈 포함, 신호 정지 노드는 내보내지 않음)
+5. `PowerSystem.settle` — 전력망(dirty 시 재구성) 수요/공급 정산, 발전기 연소, 망별 만족도 산출(드론 포트 = 충전 중일 때만 수요)
+6. 채굴기/생산 설비 `tick` — 속도 = 기본 속도 × 만족도(비전력 설비는 1), 신호 정지 시 비가동, 직후 `idleTicks` 갱신
+7. 채굴기/생산 설비/저장 상자/요청 상자 정면 배출(`pushToFront`, 합류 라운드로빈 포함, 신호 정지 제외)
+8. `DroneSystem.step` — (10틱마다) 배정 → 이동·적재·하역 → 포트 충전
+9. `advanceResearch` — 활성 연구에 허브 재고 투입, 비용 충족 시 완료(`lastCompletedResearch`, 파생 값)
+10. `tick += 1`
 
-허브 납품(`hubAccept`)은 2·3·6단계 중 발생하며 누적 납품·분당 버킷·10분 이력·**허브 재고**를 동시에 1 증가시킨다.
+허브 납품(`hubAccept`)은 3·4·7단계 중 발생하며 누적 납품·분당 버킷·10분 이력·**허브 재고**를 동시에 1 증가시킨다.
 
 ### 경제 / 연구 규칙 (`economy.ts`, `research.ts`)
 | 항목 | 값 / 규칙 |
@@ -73,28 +89,28 @@ flowchart LR
 | 허브 재고 | `world.inventory`(정수, 아이템별). 시작 재고 `START_INVENTORY` = 철판 150 · 톱니 12 |
 | 건설 비용 | `BUILD_COSTS`(registry). `place` 성공 시 차감, `remove` 시 100% 환불, 벨트 위 벨트(방향 교체)는 무료. 내부 아이템은 환불하지 않음 |
 | 배치 검사 순서 | `canPlace`: 배치 가능 종류 → **해금** → 맵 범위/겹침 → 채굴기 자원 → **비용**(`ignoreCost` 옵션으로 생략 가능, 청사진 총비용 검사용) |
-| 해금 | 초기: 벨트·상자·채굴기·용광로·조립기 / 제련 2종·톱니. 연구: 물류(분배기·지하 벨트), 전자공학(구리선·회로 레시피), 전력(선행 전자공학; 발전기·전신주), 전기 자동화(선행 전력; 전기 채굴기·전기 조립기) |
+| 해금 | 초기: 벨트·상자·채굴기·용광로·조립기 / 제련 2종·톱니. 연구: 물류(분배기·지하 벨트), 전자공학(구리선·회로 레시피), 전력(선행 전자공학; 발전기·전신주), 전기 자동화(선행 전력; 전기 채굴기·전기 조립기), 회로망(선행 전자공학; 신호선·벨트 센서·조건 게이트), 로보틱스(선행 전기 자동화·회로망; 드론 포트·공급/요청 상자) |
 | 연구 진행 | 활성 연구 1개. 매 틱 `ITEM_IDS` 순서로 `min(남은 필요량, 재고)`를 재고 → `progress[id]`로 이전. 연구별 진행분은 전환·중지해도 보존 |
 | 레시피 | `setRecipe`는 진행 모드에서 미해금 레시피 거부. 이미 배치된 건물은 샌드박스 해제 후에도 유지 |
 
 ### 병목 분류 (`production.machineStatus`)
-- 대상: 채굴기·생산 설비. `active`이면 `WORKING`. 아니면 출력 막힘 → 입력 부족 → 전력 없음 → 연료 없음 순서로 판정(레시피 없음·자원 없음 포함). 정수 상수(`MachineStatus`)로 반환해 렌더 핫루프 할당 없음.
+- 대상: 채굴기·생산 설비. `active`이면 `WORKING`. 아니면 **신호 정지(`DISABLED`)** → (채굴기: 자원 없음/고갈 →) 출력 막힘 → 입력 부족 → 전력 없음 → 연료 없음 순서로 판정(레시피 없음 포함). 정수 상수(`MachineStatus`)로 반환해 렌더 핫루프 할당 없음.
 - 표시용 `bottleneckStatus`는 `idleTicks ≥ BOTTLENECK_IDLE_TICKS(20)`일 때만 사유 반환(1틱 깜박임 억제).
 
 ### 실행 취소 / 청사진 (`history.ts`, `blueprint.ts`)
-- UI의 모든 월드 변경(배치·철거·회전·레시피·붙여넣기)은 `CommandHistory` 경유 → 엔진 공개 API. 이력은 세이브 미포함, 새 맵/로드 시 초기화, 상한 200.
+- UI의 모든 월드 변경(배치·철거·회전·레시피·붙여넣기·**신호선 칠하기/지우기·건물 설정**)은 `CommandHistory` 경유 → 엔진 공개 API. 철거 취소는 레시피와 설정(필터·수량·연산·제어)을 복원한다. 이력은 세이브 미포함, 새 맵/로드 시 초기화, 상한 200. 연구·샌드박스·탐사는 이력 대상이 아니다.
 - 레코드는 대상 건물 id를 기억하고 id 일치 시에만 역연산. 철거 취소/배치 재실행으로 재생성된 건물의 새 id는 이력 전체에 재매핑. 드래그·붙여넣기는 1개 항목(배치 묶음), 하위 레코드별 `done` 플래그로 부분 실패 후에도 redo 일관성 유지.
-- 청사진 = `{width, height, entries[{kind,dx,dy,dir,recipe}]}`(허브 제외, 경계 상자로 트림, dy→dx 정렬). 회전 `(dx,dy) → (h-1-dy, dx)`, 회전 가능 건물만 방향 +1.
+- 청사진 = `{width, height, entries[{kind,dx,dy,dir,recipe}]}`(허브 제외, 경계 상자로 트림, dy→dx 정렬). 회전 `(dx,dy) → (h-1-dy, dx)`, 회전 가능 건물만 방향 +1. **신호선·건물 설정(필터·연산·수량·제어)은 복사하지 않는다**(형식 v1 유지).
 - 공유 문자열: `{"format":"gridforge-blueprint","version":1,"width","height","entries":[[kind,dx,dy,dir,recipe]]}`. `parseBlueprint`는 형식·버전·크기(≤64)·엔트리 수(≤4096)·좌표·종류·레시피 계열·중복 칸을 검증.
 - 붙여넣기는 all-or-nothing: `planPaste`가 전 엔트리 배치 가능(해금·지형·겹침, 벨트 위 벨트 허용)·레시피 해금·총비용을 사전 검증한 뒤에만 배치.
 
 ### 운송 규칙
-- 벨트 1칸 = 아이템 최대 1개. 8틱/타일(분당 150개).
+- 벨트 1칸 = 아이템 최대 1개. 8틱/타일(분당 150개). **벨트 센서는 모든 운송 규칙에서 벨트와 동일**(`isBeltLike`).
 - 벨트는 뒤/옆에서 입력, **정면 타일로부터의 입력은 거부**(마주보기 방지).
 - 분배기(1×1)는 **후면에서만 입력**, 좌/우 교대 출력, 한쪽 불가 시 다른 쪽.
 - 해석은 하류 우선 재귀. 각 노드는 틱당 1회만 해석 → 아이템은 틱당 최대 1칸 이동.
-- 모든 칸이 가득 차고 전부 준비된 **순수 벨트 순환**은 동시 회전(교착·복제 방지). 분배기·지하 벨트가 포함된 순환은 막힘으로 처리.
-- 생산 설비/채굴기/상자는 1×1, 모든 면 입력(설비), 정면 1칸으로 출력.
+- 모든 칸이 가득 차고 전부 준비된 **순수 벨트(벨트 센서 포함) 순환**은 동시 회전(교착·복제 방지). 분배기·지하 벨트·신호 정지 노드가 포함된 순환은 막힘으로 처리.
+- 생산 설비/채굴기/상자는 1×1, 모든 면 입력(설비), 정면 1칸으로 출력. 공급 상자는 모든 면 입력·배출 없음, 요청 상자는 벨트 입력 거부·정면 배출.
 
 ### 지하 벨트
 - 입구(`tunnel_in`)는 벨트와 같은 입력 규칙(정면 제외), 출구(`tunnel_out`)는 **연결된 입구로부터만** 입력.
@@ -103,11 +119,11 @@ flowchart LR
 
 ### 합류 라운드로빈
 - 대상: **비어 있는** 벨트/지하 입구. 목표의 `inputCursor`(0..3)부터 정면을 제외한 측을 순회해 **첫 번째 준비된 공급원만** 이송을 허용한다.
-- 준비된 공급원: 운송 단계 = 아직 해석되지 않은(marks 없음) 진행도 1의 운송 노드 + 출력 버퍼가 있는 정면 지향 설비 / 배출 단계 = 출력 버퍼 설비만.
+- 준비된 공급원: 운송 단계 = 아직 해석되지 않은(marks 없음) 진행도 1의 운송 노드 + 출력 버퍼가 있는 정면 지향 설비 / 배출 단계 = 출력 버퍼 설비만. **신호로 정지된 공급원은 준비된 공급원이 아니다**(양보 대상이 되면 본선 기아 발생 → `signals.test.ts` 회귀 테스트).
 - 이송 성공 시 `inputCursor = 입력 측 + 1`. 후보 집합은 단계 내 단조 감소하므로 승자는 같은 틱에 반드시 이송(분배기가 반대쪽을 택하는 경우 1틱 지연만 발생) → 교착 없음.
 
 ### 생산 규칙
-- 채굴기: 자원 타일 위에서만 설치, 20틱/개, 출력 버퍼 1, 매장량 무한(후속 주차에서 유한화 검토).
+- 채굴기: 자원 타일 위에서만 설치, 20틱/개, 출력 버퍼 1, **유한 매장량**(아래 매장량 규칙).
 - 전기 채굴기: 동일 규칙 + 진행 `cooldown += 2 × 만족도`(만족도 1에서 10틱/개).
 - 용광로: 연료(석탄) 1개 = 128틱. 레시피 `null`이면 첫 광석으로 자동 고정. 입력 버퍼 재료당 10, 출력 10.
 - 조립기: 기본 레시피 `gear`(철판 2 → 톱니 1, 40틱). 구리선(구리판 1 → 구리선 2, 20틱), 회로(철판 1 + 구리선 3 → 회로 1, 60틱).
@@ -126,24 +142,58 @@ flowchart LR
 | 만족도 | `demand === 0 ? 1 : min(1, supply / demand)`. 미연결 소비 설비 = 0 |
 | HUD 전체 만족도 | Σ min(공급, 수요) / 전체 수요(미연결 설비 수요 포함) |
 | 파생 상태 | 망 구조·만족도는 세이브 미포함. `place/remove` 시 dirty → 다음 정산 시 재구성(결정론적 id 순회) |
+| 드론 포트 | 소비 설비(전력 5). 수요는 소속 대기 드론 중 에너지 < 최대인 드론이 있을 때만(`DroneSystem.portNeedsCharge`, 직전 드론 단계 기준 파생 집합) |
 
-## 3. 세이브 스키마 (`schemaVersion: 3`)
+### 신호 규칙 (`signals.ts`)
+| 항목 | 값 / 규칙 |
+| :--- | :--- |
+| 신호선 | `world.wires`(타일별 0/1) **점유 맵과 독립된 오버레이** → 벨트·설비 아래 배선 가능. 비용 구리선 1/칸(철거 환불), 해금 = 회로망 |
+| 네트워크 | 4방향 인접 신호선 칸의 연결 요소(유니언-파인드, 루트 = 최소 타일 인덱스, 번호 = 루트 등장 순). **조건 게이트 칸은 절연**. 신호선·건물 변경·설정 변경 시 dirty → 다음 평가에서 재구성 |
+| 네트워크 값 | 소스 출력 합(정수). 벨트 센서 = 필터(null = 전체)와 일치하는 아이템 보유 시 자기 칸에 1, 조건 게이트 = 저장된 `signal`을 정면 칸에 |
+| 조건 게이트 | A = 좌측 칸 값, B = 우측 칸 값, K = `amount`(0..9999). `and`·`or`·`not`(A = 0)·`gt`/`lt`/`eq`(A vs K) → 0/1. 이번 틱 값으로 계산해 `signal`에 저장 → **다음 틱 네트워크에 반영(1틱 지연)**. 순환 회로도 결정론적 |
+| 제어 | `control`: 0 무관 · 1 값 > 0일 때 가동 · 2 값 = 0일 때 가동(자기 칸 네트워크, 없으면 0). 대상(`isControllable`): 운송 노드(이동 정지, 입력은 허용)·채굴기·생산 설비(생산·배출 정지, 전력 수요 0)·저장/요청 상자(배출 정지) |
+
+### 드론 규칙 (`drones.ts`)
+| 항목 | 값 / 규칙 |
+| :--- | :--- |
+| 구성 | 포트 1기 = 드론 2기(배치 시 생성 · 철거 시 소멸, 운반 중 화물 포함). 드론 id는 `nextDroneId`로 별도 발급, `world.drones`는 id 오름차순 |
+| 배정 | 10틱마다. 요청 상자(필터 지정·수량 > 0) id 순 → 부족량 = min(요청량 − 보유 − 이동 중, 48 − 총보유 − 이동 중) → Chebyshev ≤ 24 공급 상자를 (거리², id) 순으로, 가용(보유 − 예약) > 0이고 유효 드론이 있는 첫 상자 선택. 드론 = 소속 포트 반경 12 안에 두 상자가 모두 있고 (대기 또는 귀환 중)·에너지 ≥ 300인 드론 중 공급 상자에 가장 가까운 것(동률 id). 1회 최대 4개 |
+| 예약 | 저장하지 않음. 단계 1(적재 이동) 드론의 `src`/`item`/`count`가 예약, 단계 1·2의 `dst`/`count`가 이동 중 수량 → 매 배정에서 파생 |
+| 이동 | 직선 0.25타일/틱(`Math.sqrt`), 비행 1틱 = 에너지 1(최대 600), 에너지 0이면 0.05타일/틱. 도착: 공급 상자에서 min(예약, 보유) 적재(0이면 취소) → 요청 상자에 하역(용량 초과분 소멸, 예약으로 발생하지 않음) → 귀환 → 대기 |
+| 충전 | 대기 드론 에너지 += 4 × 포트 전력 만족도(미연결 포트 = 0) |
+| 철거 | 대상 상자가 없거나 종류가 다르면 다음 드론 단계에서 취소·귀환(운반 중 화물 소멸). 건물 id는 재사용되지 않으므로 오참조 없음 |
+
+### 매장량 / 탐사 규칙 (`deposits.ts`)
+| 항목 | 값 / 규칙 |
+| :--- | :--- |
+| 용량 | `depositCap[idx]` = 1500 + hash32(seed, idx) mod 1501(파생). 잔여 = 용량 − `mined[idx]` |
+| 채굴 | 채굴 1회마다 `mined += 1`(**샌드박스는 누적하지 않음 = 무한**). 잔여 0 = 고갈: 자원 코드는 유지, `resourceAt` = null(신규 채굴기 배치 불가, 기존 채굴기 "자원 없음(고갈)") |
+| 탐사 | `engine.explore(resource)`. 비용 철판 20 + 10 × 탐사 횟수, **해당 자원 잔여 총량 0이면 무료**. 순번 n의 전용 난수로 후보 12곳(가장자리 3칸 제외, 허브 중심 거리 ≥ 10) 중 점수(점유 칸 × 4 − 새 자원 칸) 최소 선택, 다른 전용 난수로 경계 노이즈. 자원 코드 0인 칸(허브 주변 제외)만 덮어쓴다. 실행 취소 대상 아님 |
+| 재현 | `explorations[]`(자원·중심·반경)를 기본 지형 위에 순서대로 다시 찍는다(점유와 무관 → 로드 시 동일) |
+
+## 3. 세이브 스키마 (`schemaVersion: 4`)
 ```ts
-interface SaveSnapshotV3 {
-  schemaVersion: 3; seed; width; height; tick; nextId; hubId;
-  buildings: BuildingEntity[]; // id 오름차순, inputCursor(0..3)·idleTicks(정수) 포함
+interface SaveSnapshotV4 {
+  schemaVersion: 4; seed; width; height; tick; nextId; hubId;
+  buildings: BuildingEntity[]; // id 오름차순, inputCursor(0..3)·idleTicks(정수)·filter·amount·gateOp·control(0..2)·signal(0/1) 포함
   stats: { delivered; buckets /* 아이템별 60칸(1초) */; bucketIndex; history /* 아이템별 60칸(10초) */; historyIndex };
   inventory: Record<ItemId, number>; // 허브 재고(전 아이템, 비음수 정수)
   sandbox: boolean;
   research: { active: ResearchId | null; progress: Partial<Record<ResearchId, ItemStacks>>; completed: ResearchId[] };
+  wires: number[];                 // 신호선 타일 인덱스(엄격 오름차순)
+  drones: DroneState[];            // id 오름차순 {id, port, x, y, px, py, phase 0..3, src, dst, item, count 0..4, energy 0..600}
+  nextDroneId: number;
+  mined: Array<[number, number]>;  // [타일 인덱스, 누적 채굴량] 희소(인덱스 오름차순, 0 제외)
+  explorations: { resource; x; y; radius }[]; // 적용 순서
 }
 ```
-- `localStorage` 키: `gridforge.save.v3`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v3 키가 없으면 `gridforge.save.v2` → `gridforge.save.v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음).
-- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` 체인 후 v3 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼 길이/인덱스·재고(알 수 없는 아이템/음수)·연구(알 수 없는 ID, 완료 중복, 선행 미충족 완료/활성, 완료된 연구의 활성, 진행량이 비용 범위 밖).
+- `localStorage` 키: `gridforge.save.v4`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v4 키가 없으면 `gridforge.save.v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 효과음 설정은 별도 키 `gridforge.settings`.
+- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` 체인 후 v4 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(센서/요청 상자만)·amount(요청 상자 ≤ 48, 그 외 ≤ 9999)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·id 오름차순 < nextDroneId; src/dst는 철거되었을 수 있어 id 범위만).
 - `progress`/`cooldown`은 유한 비음수 실수(전력 만족도에 따른 소수 진행), `fuelTicks`·`idleTicks`는 정수.
 - `migrateV1toV2`(순수 함수): `schemaVersion=2`, 모든 건물 `inputCursor=0`, 통계에 신규 아이템 0 보충. v1 픽스처(`tests/fixtures/save-v1.json`, v1 코드로 생성)로 회귀 테스트.
 - `migrateV2toV3`(순수 함수): `schemaVersion=3`, 모든 건물 `idleTicks=0`, `history` 0 채움·`historyIndex=0`, **`sandbox=true`**(무료 건설 시절 데이터 보존), **`inventory` = 누적 납품량 복사**, 연구 진행 없음. v2 픽스처(`tests/fixtures/save-v2.json`, 커밋 `f4bc2bb` 코드로 생성)로 회귀 테스트.
-- 스키마 변경 시: `schemaVersion` 증가 + `migrateV3toV4` 형태의 순수 함수 + 이전 버전 코드로 만든 픽스처 테스트 추가.
+- `migrateV3toV4`(순수 함수): `schemaVersion=4`, 모든 건물 `filter=null, amount=0, gateOp='and', control=0, signal=0`, `wires=[]`·`drones=[]`·`nextDroneId=1`·`mined=[]`(v3 시절 무한 매장량 → 전 타일 미채굴으로 시작)·`explorations=[]`. v3 픽스처(`tests/fixtures/save-v3.json`, 커밋 `4c1f568` 코드로 생성: 시드 3030, tick 600, 진행 모드, 연구 2종 완료·전력 진행 중, 건물 33)로 회귀 테스트.
+- 스키마 변경 시: `schemaVersion` 증가 + `migrateV4toV5` 형태의 순수 함수 + 이전 버전 코드로 만든 픽스처 테스트 추가.
 
 ## 4. 렌더링 / 루프 불변식
 - `requestAnimationFrame` 루프에서 프레임 `dt`는 최대 250ms로 클램핑, 틱 어큐뮬레이터로 고정 스텝 실행(배속 시 상한 = 5틱 × 배속).
@@ -152,13 +202,24 @@ interface SaveSnapshotV3 {
 - 렌더 핫루프에서 객체/배열/문자열 생성 금지(스크래치 객체 재사용, 폰트 문자열 캐시). 병목 배지는 정수 상태 코드로 판정.
 - 청사진 붙여넣기 고스트의 엔트리별 배치 가능 여부(`pasteValid`)는 렌더러가 아닌 컨트롤러가 호버 타일 변경·월드 변경·HUD 주기(200ms, 재고 변동)마다 계산해 캐시한다.
 - 처리량 그래프는 HUD 갱신 주기(200ms)에만 별도 `<canvas>`에 다시 그린다.
-- `Renderer.dispose()`는 `ResizeObserver`를, `App.dispose()`는 `requestAnimationFrame`·타이머·이벤트 리스너를 해제한다(Vite HMR 대응).
+- `Renderer.dispose()`는 `ResizeObserver`를, `App.dispose()`는 `requestAnimationFrame`·타이머·이벤트 리스너·미니맵·사운드를 해제한다(Vite HMR 대응).
+- **LOD**: 타일당 16px 미만이면 건물을 종류별 일괄 사각형 경로(`drawSimpleBatch`)로, 자원은 자갈 없이 그린다. 6px 미만은 벨트 아이템 생략. 상세 모드에서도 벨트·벨트 센서 바탕은 바탕/테두리/쉐브론 3개의 일괄 경로(`drawBeltsBatch`, save/rotate/clip 없음), 자원 타일은 자원별 일괄 경로.
+- 신호선은 건물 위 오버레이(값 > 0 네트워크는 밝은 녹색, 같은 네트워크 인접 칸만 연결선), 신호선 도구 선택 시 굵게. 제어 건물은 우하단 사각(초록 가동/빨강 정지). 드론은 `px,py → x,y`를 `alpha`로 보간.
+- 미니맵(`render/minimap.ts`)은 HUD 주기(200ms)에만 갱신: 타일 1개 = 1px `ImageData`(맵 크기 변경 시에만 재생성) → 오프스크린 캔버스 → 168px로 확대, 뷰포트 사각형, 클릭/드래그 = 카메라 이동.
+- 효과음(`audio/sound.ts`): 첫 `pointerdown`/`keydown`에서 `AudioContext` 생성·`resume()`, 실행 상태가 아니면 재생하지 않음. 램프는 `setValueAtTime` 앵커 후 `exponentialRampToValueAtTime`(최소 0.0001), 재생 끝난 노드는 `onended`에서 `disconnect`. 같은 소리 최소 간격 45ms. 시뮬레이션과 무관(결정론 영향 없음).
+- 상단 바 높이(줄바꿈)는 `--hud-top`, 인스펙터 하단은 `--insp-bottom` CSS 변수로 전달해 패널 겹침을 막는다.
+
+### 성능 기준선 / WebWorker 분리 판단
+- 완료 기준 벤치마크(`tests/benchmark.test.ts`, `buildTenThousand`): 128×128 헤드리스 월드 건물 12,434(전기 채굴·제련·신호·드론 218기 혼합), 200틱 평균 < 25ms/틱(20TPS 예산 50ms의 50%)을 단언. 측정 평균 약 7ms, p95 약 9ms.
+- 브라우저 실측(헤드리스 Chromium, 같은 월드 주입): 실제 렌더 루프에서 20.0~20.4 TPS 유지(기본 줌·최소 줌).
+- 판단: 메인 스레드 시뮬레이션이 1배속 예산의 약 15%만 사용하므로 **WebWorker 분리는 보류**. 필요 시 설계: `src/sim`은 DOM 무의존이므로 워커에서 `SimulationEngine`을 소유하고, 메인은 커맨드(`CommandHistory` 호출)를 메시지로 보내며, 워커는 틱마다 렌더용 최소 상태(건물 위치/종류/방향/아이템/활성, 드론 좌표)를 `Transferable` 배열로 게시한다. 렌더러의 `engine` 직접 참조를 읽기 전용 뷰 인터페이스로 교체하는 것이 선행 작업이다.
 
 ## 5. 확장 지점
 | 추가 대상 | 위치 |
 | :--- | :--- |
 | 아이템 / 레시피 | `registry.ts`의 `ITEM_IDS`, `ITEMS`, `RECIPES` (+ 세이브 검증은 자동 반영, 통계·재고 항목 추가 시 마이그레이션에 보충 로직 필요). 연구 해금이 필요하면 `RESEARCH[].unlocksRecipes`, 아니면 `INITIAL_RECIPES` |
-| 신규 건물 | `types.ts` `BuildingKind` → `registry.ts` `BUILDINGS`(전력 소비/공급·속도 포함)·`BUILD_COSTS`·해금(`INITIAL_BUILDINGS` 또는 `RESEARCH[].unlocksBuildings`) → `engine.step` 처리 → `transport.acceptItem` → `renderer.drawShape` → `controller.TOOL_ORDER/TOOL_KEYS` → `hud` 라벨·인스펙터 |
+| 신규 건물 | `types.ts` `BuildingKind` → `registry.ts` `BUILDINGS`(전력 소비/공급·속도 포함)·`BUILD_COSTS`·`BUILDABLE_KINDS`·해금(`INITIAL_BUILDINGS` 또는 `RESEARCH[].unlocksBuildings`)·필요 시 `isControllable`/`isOutputKind`/`isChestKind` → `engine.step` 처리 → `transport.acceptItem` → `renderer.drawShape`·`SIMPLE_COLORS` → `minimap.KIND_HEX` → `controller.TOOL_ORDER/TOOL_KEYS` → `hud` 라벨·인스펙터 |
+| 신규 건물 설정 | `types.ts` `BuildingConfig` + `BuildingEntity` 필드(세이브 스키마 변경) → `engine.configOf/configure` 검증 → `history` config 레코드는 자동 적용 → `hud.updateConfig` 컨트롤 |
 | 신규 연구 | `types.ts` `ResearchId` + `registry.ts` `RESEARCH_IDS`(위상 정렬 순서)·`RESEARCH`. 세이브 `progress`는 누락 ID를 빈 진행으로 허용하므로 스키마 버전 증가 불필요 |
 | 신규 시스템(전력 등) | `src/sim/<system>.ts` 모듈 + `engine.step`에 단계 추가 + `ARCHITECTURE.md` 틱 순서 갱신 |
 | 신규 UI 변경 커맨드 | `history.ts`에 레코드 종류(`Rec`)와 `undoRec`/`redoRec` 분기 추가 → 컨트롤러/HUD는 엔진 대신 `CommandHistory` 호출 |
