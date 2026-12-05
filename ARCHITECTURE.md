@@ -157,11 +157,11 @@ flowchart LR
 | 항목 | 값 / 규칙 |
 | :--- | :--- |
 | 구성 | 포트 1기 = 드론 2기(배치 시 생성 · 철거 시 소멸, 운반 중 화물 포함). 드론 id는 `nextDroneId`로 별도 발급, `world.drones`는 id 오름차순 |
-| 배정 | 10틱마다. 요청 상자(필터 지정·수량 > 0) id 순 → 부족량 = min(요청량 − 보유 − 이동 중, 48 − 총보유 − 이동 중) → Chebyshev ≤ 24 공급 상자를 (거리², id) 순으로, 가용(보유 − 예약) > 0이고 유효 드론이 있는 첫 상자 선택. 드론 = 소속 포트 반경 12 안에 두 상자가 모두 있고 (대기 또는 귀환 중)·에너지 ≥ 300인 드론 중 공급 상자에 가장 가까운 것(동률 id). 1회 최대 4개 |
-| 예약 | 저장하지 않음. 단계 1(적재 이동) 드론의 `src`/`item`/`count`가 예약, 단계 1·2의 `dst`/`count`가 이동 중 수량 → 매 배정에서 파생 |
+| 배정 | 10틱마다. 요청 상자(필터 지정·수량 > 0) id 순 → 부족량 = min(요청량 − 보유 − 해당 아이템 이동 중, 48 − 총보유 − 전체 이동 중) → Chebyshev ≤ 24 공급 상자를 (거리², id) 순으로, 가용(보유 − 예약) > 0이고 유효 드론이 있는 첫 상자 선택. 드론 = 소속 포트 반경 12 안에 두 상자가 모두 있고 (대기 또는 귀환 중)·에너지 ≥ 300인 드론 중 공급 상자에 가장 가까운 것(동률 id). 1회 최대 4개 |
+| 예약 | 저장하지 않음. 단계 1(적재 이동) 드론의 `src`/`item`/`count`가 예약, 단계 1·2의 `dst`/`item`/`count`가 아이템별·전체 이동 중 수량 → 매 배정에서 파생 |
 | 이동 | 직선 0.25타일/틱(`Math.sqrt`), 비행 1틱 = 에너지 1(최대 600), 에너지 0이면 0.05타일/틱. 도착: 공급 상자에서 min(예약, 보유) 적재(0이면 취소) → 요청 상자에 하역(용량 초과분 소멸, 예약으로 발생하지 않음) → 귀환 → 대기 |
 | 충전 | 대기 드론 에너지 += 4 × 포트 전력 만족도(미연결 포트 = 0) |
-| 철거 | 대상 상자가 없거나 종류가 다르면 다음 드론 단계에서 취소·귀환(운반 중 화물 소멸). 건물 id는 재사용되지 않으므로 오참조 없음 |
+| 철거 | 단계 1(적재 이동)에서는 `src`·`dst` 중 하나라도 없거나 종류가 다르면 적재 전에 즉시 취소·귀환(공급 상자 재고 보존). 단계 2(하역 이동)에서 `dst`가 사라지면 취소·귀환하며 운반 중 화물은 소멸. 건물 id는 재사용되지 않으므로 오참조 없음 |
 
 ### 매장량 / 탐사 규칙 (`deposits.ts`)
 | 항목 | 값 / 규칙 |
@@ -188,7 +188,7 @@ interface SaveSnapshotV4 {
 }
 ```
 - `localStorage` 키: `gridforge.save.v4`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v4 키가 없으면 `gridforge.save.v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 효과음 설정은 별도 키 `gridforge.settings`.
-- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` 체인 후 v4 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(센서/요청 상자만)·amount(요청 상자 ≤ 48, 그 외 ≤ 9999)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·id 오름차순 < nextDroneId; src/dst는 철거되었을 수 있어 id 범위만).
+- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` 체인 후 v4 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(센서/요청 상자만)·amount(요청 상자 ≤ 48, 조건 게이트 ≤ 9999, 그 외 = 0)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·비가동 시 `src = dst = 0`·id 오름차순 < nextDroneId; 가동 시 `src`/`dst`는 철거되었을 수 있어 id 범위만).
 - `progress`/`cooldown`은 유한 비음수 실수(전력 만족도에 따른 소수 진행), `fuelTicks`·`idleTicks`는 정수.
 - `migrateV1toV2`(순수 함수): `schemaVersion=2`, 모든 건물 `inputCursor=0`, 통계에 신규 아이템 0 보충. v1 픽스처(`tests/fixtures/save-v1.json`, v1 코드로 생성)로 회귀 테스트.
 - `migrateV2toV3`(순수 함수): `schemaVersion=3`, 모든 건물 `idleTicks=0`, `history` 0 채움·`historyIndex=0`, **`sandbox=true`**(무료 건설 시절 데이터 보존), **`inventory` = 누적 납품량 복사**, 연구 진행 없음. v2 픽스처(`tests/fixtures/save-v2.json`, 커밋 `f4bc2bb` 코드로 생성)로 회귀 테스트.
@@ -197,7 +197,7 @@ interface SaveSnapshotV4 {
 
 ## 4. 렌더링 / 루프 불변식
 - `requestAnimationFrame` 루프에서 프레임 `dt`는 최대 250ms로 클램핑, 틱 어큐뮬레이터로 고정 스텝 실행(배속 시 상한 = 5틱 × 배속).
-- 렌더러는 `alpha = acc / TICK_MS`로 벨트 아이템 위치를 보간한다(시뮬레이션 상태는 변경하지 않음).
+- 렌더러는 `alpha = acc / TICK_MS`로 벨트 아이템 위치를 보간한다(시뮬레이션 상태는 변경하지 않으며, 신호로 정지된 노드는 보간·쉐브론 위상을 고정한다).
 - `devicePixelRatio`는 `Math.min(dpr, 2)`로 상한.
 - 렌더 핫루프에서 객체/배열/문자열 생성 금지(스크래치 객체 재사용, 폰트 문자열 캐시). 병목 배지는 정수 상태 코드로 판정.
 - 청사진 붙여넣기 고스트의 엔트리별 배치 가능 여부(`pasteValid`)는 렌더러가 아닌 컨트롤러가 호버 타일 변경·월드 변경·HUD 주기(200ms, 재고 변동)마다 계산해 캐시한다.
@@ -206,13 +206,13 @@ interface SaveSnapshotV4 {
 - **LOD**: 타일당 16px 미만이면 건물을 종류별 일괄 사각형 경로(`drawSimpleBatch`)로, 자원은 자갈 없이 그린다. 6px 미만은 벨트 아이템 생략. 상세 모드에서도 벨트·벨트 센서 바탕은 바탕/테두리/쉐브론 3개의 일괄 경로(`drawBeltsBatch`, save/rotate/clip 없음), 자원 타일은 자원별 일괄 경로.
 - 신호선은 건물 위 오버레이(값 > 0 네트워크는 밝은 녹색, 같은 네트워크 인접 칸만 연결선), 신호선 도구 선택 시 굵게. 제어 건물은 우하단 사각(초록 가동/빨강 정지). 드론은 `px,py → x,y`를 `alpha`로 보간.
 - 미니맵(`render/minimap.ts`)은 HUD 주기(200ms)에만 갱신: 타일 1개 = 1px `ImageData`(맵 크기 변경 시에만 재생성) → 오프스크린 캔버스 → 168px로 확대, 뷰포트 사각형, 클릭/드래그 = 카메라 이동.
-- 효과음(`audio/sound.ts`): 첫 `pointerdown`/`keydown`에서 `AudioContext` 생성·`resume()`, 실행 상태가 아니면 재생하지 않음. 램프는 `setValueAtTime` 앵커 후 `exponentialRampToValueAtTime`(최소 0.0001), 재생 끝난 노드는 `onended`에서 `disconnect`. 같은 소리 최소 간격 45ms. 시뮬레이션과 무관(결정론 영향 없음).
+- 효과음(`audio/sound.ts`): 첫 `pointerdown`/`keydown` 캡처 단계에서 `AudioContext` 생성·`resume()`(첫 클릭 효과음 누락 방지), 실행 상태가 아니면 재생하지 않음. 램프는 `setValueAtTime` 앵커 후 `exponentialRampToValueAtTime`(최소 0.0001), 재생 끝난 노드는 `onended`에서 `disconnect`. 같은 소리 최소 간격 45ms. 시뮬레이션과 무관(결정론 영향 없음).
 - 상단 바 높이(줄바꿈)는 `--hud-top`, 인스펙터 하단은 `--insp-bottom` CSS 변수로 전달해 패널 겹침을 막는다.
 
 ### 성능 기준선 / WebWorker 분리 판단
-- 완료 기준 벤치마크(`tests/benchmark.test.ts`, `buildTenThousand`): 128×128 헤드리스 월드 건물 12,434(전기 채굴·제련·신호·드론 218기 혼합), 200틱 평균 < 25ms/틱(20TPS 예산 50ms의 50%)을 단언. 측정 평균 약 7ms, p95 약 9ms.
-- 브라우저 실측(헤드리스 Chromium, 같은 월드 주입): 실제 렌더 루프에서 20.0~20.4 TPS 유지(기본 줌·최소 줌).
-- 판단: 메인 스레드 시뮬레이션이 1배속 예산의 약 15%만 사용하므로 **WebWorker 분리는 보류**. 필요 시 설계: `src/sim`은 DOM 무의존이므로 워커에서 `SimulationEngine`을 소유하고, 메인은 커맨드(`CommandHistory` 호출)를 메시지로 보내며, 워커는 틱마다 렌더용 최소 상태(건물 위치/종류/방향/아이템/활성, 드론 좌표)를 `Transferable` 배열로 게시한다. 렌더러의 `engine` 직접 참조를 읽기 전용 뷰 인터페이스로 교체하는 것이 선행 작업이다.
+- 완료 기준 벤치마크(`tests/benchmark.test.ts`, `buildTenThousand`): 128×128 헤드리스 월드 건물 12,434(전기 채굴·제련·신호·드론 218기 혼합), 200틱 평균 < 25ms/틱(20TPS 예산 50ms의 50%)을 단언. 측정 평균 약 3.1~3.5ms/틱, p95 약 4.8~5.8ms(타일 인덱스 에포크 `marks`·종류별 파생 목록·`gridIndexByTile` 적용 후).
+- 브라우저 실측(헤드리스 Chromium, 같은 월드 주입): 시뮬레이션 `step` 평균 약 2.1~2.4ms/틱, 실제 렌더 루프에서 20.0~20.1 TPS 유지(기본 줌·최소 줌, 소프트웨어 래스터 약 26~31 FPS).
+- 판단: 메인 스레드 시뮬레이션이 1배속 예산의 약 5~7%만 사용하므로 **WebWorker 분리는 보류**. 필요 시 설계: `src/sim`은 DOM 무의존이므로 워커에서 `SimulationEngine`을 소유하고, 메인은 커맨드(`CommandHistory` 호출)를 메시지로 보내며, 워커는 틱마다 렌더용 최소 상태(건물 위치/종류/방향/아이템/활성, 드론 좌표)를 `Transferable` 배열로 게시한다. 렌더러의 `engine` 직접 참조를 읽기 전용 뷰 인터페이스로 교체하는 것이 선행 작업이다.
 
 ## 5. 확장 지점
 | 추가 대상 | 위치 |
