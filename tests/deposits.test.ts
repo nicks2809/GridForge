@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { computeDepositCaps, totalRemaining } from '../src/sim/deposits';
+import { computeDepositCaps, remainingByResource, totalRemaining } from '../src/sim/deposits';
 import { DEPOSIT_MAX, DEPOSIT_MIN, EXPLORE_BASE_COST, EXPLORE_COST_STEP, resourceCode } from '../src/sim/registry';
 import { MachineStatus } from '../src/sim/production';
 import { hubOrigin } from '../src/sim/worldGen';
@@ -72,6 +72,11 @@ describe('deposits (유한 매장량 · 탐사)', () => {
     }
     expect(changed).toBe(r.tiles);
     expect(totalRemaining(e.world, 'iron_ore')).toBeGreaterThan(ironBefore);
+    expect(remainingByResource(e.world)).toEqual({
+      iron_ore: totalRemaining(e.world, 'iron_ore'),
+      copper_ore: totalRemaining(e.world, 'copper_ore'),
+      coal: totalRemaining(e.world, 'coal'),
+    });
     // 두 번째 탐사 비용 증가
     expect(e.explorationCost('coal')).toEqual({ iron_plate: EXPLORE_BASE_COST + EXPLORE_COST_STEP });
     expect(e.explore('coal').ok).toBe(true);

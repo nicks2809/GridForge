@@ -13,7 +13,7 @@ import {
 import type { MachineStatusCode } from './production';
 import { PowerSystem } from './power';
 import type { PowerGrid, PowerStats } from './power';
-import { SignalSystem, isSignalOff } from './signals';
+import { SignalSystem } from './signals';
 import { DroneSystem, droneCargo } from './drones';
 import { explorationCost, minableResourceAt, planExploration, remainingAt, stampExploration } from './deposits';
 import {
@@ -97,6 +97,12 @@ export class SimulationEngine {
   readonly drones: DroneSystem;
   /** 직전 step에서 완료된 연구(UI 알림용 파생 값, 세이브 미포함) */
   lastCompletedResearch: ResearchId | null = null;
+  /** 틱 루프용 종류별 파생 건물 목록(id 오름차순 유지, 배치·철거 시 재구성) */
+  private transports: BuildingEntity[] = [];
+  private producers: BuildingEntity[] = [];
+  private outputs: BuildingEntity[] = [];
+  private listsDirty = true;
+  private lastListLen = -1;
 
   constructor(readonly world: WorldState) {
     this.transport = new TransportSolver(world);
@@ -125,30 +131,49 @@ export class SimulationEngine {
     return this.world.tick;
   }
 
-  /** 1틱 진행: 통계 회전 → 신호 평가 → 벨트 전진 → 이송 해석 → 전력 정산 → 생산 → 배출 → 드론 → 연구 */
-  step(): void {
-    const w = this.world;
-    rollStats(w);
-    this.signals.evaluate();
-    this.transport.advance();
-    this.transport.resolveAll();
-    this.power.settle();
-
-    const list = w.buildingList;
+  private rebuildLists(): void {
+    const list = this.world.buildingList;
+    this.transports.length = 0;
+    this.producers.length = 0;
+    this.outputs.length = 0;
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
       const k = b.kind;
-      if (k !== 'miner' && k !== 'electric_miner' && k !== 'furnace' && k !== 'assembler' && k !== 'electric_assembler') continue;
-      if (b.control !== 0 && isSignalOff(w, b)) b.active = false;
+      if (isTransportKind(k)) this.transports.push(b);
+      if (isMinerKind(k) || isMachineKind(k)) this.producers.push(b);
+      if (isOutputKind(k)) this.outputs.push(b);
+    }
+    this.listsDirty = false;
+    this.lastListLen = list.length;
+  }
+
+  /** 1틱 진행: 통계 회전 → 신호 평가 → 벨트 전진 → 이송 해석 → 전력 정산 → 생산 → 배출 → 드론 → 연구 */
+  step(): void {
+    const w = this.world;
+    if (this.listsDirty || this.lastListLen !== w.buildingList.length) this.rebuildLists();
+    rollStats(w);
+    this.signals.evaluate();
+    this.transport.advance(this.transports);
+    this.transport.resolveAll(this.transports);
+    this.power.settle();
+
+    const off = w.signalOff;
+    const width = w.width;
+    const producers = this.producers;
+    for (let i = 0; i < producers.length; i++) {
+      const b = producers[i]!;
+      const k = b.kind;
+      if (b.control !== 0 && off[b.y * width + b.x] === 1) b.active = false;
       else if (k === 'miner') tickMiner(w, b);
       else if (k === 'electric_miner') tickMiner(w, b, BUILDINGS.electric_miner.speed * this.power.satisfactionOf(b));
       else if (k === 'electric_assembler') tickMachine(b, BUILDINGS.electric_assembler.speed * this.power.satisfactionOf(b));
       else tickMachine(b);
       updateIdle(b);
     }
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      if (!isOutputKind(b.kind) || isSignalOff(w, b)) continue;
+    const outputs = this.outputs;
+    for (let i = 0; i < outputs.length; i++) {
+      const b = outputs[i]!;
+      if (b.control !== 0 && off[b.y * width + b.x] === 1) continue;
       const item = peekOutput(b);
       if (item !== null && pushToFront(w, b, item)) takeOutput(b, item);
     }
@@ -239,6 +264,7 @@ export class SimulationEngine {
     w.buildings.set(b.id, b);
     w.buildingList.push(b);
     stampOccupancy(w, b, b.id);
+    this.listsDirty = true;
     this.power.markDirty();
     this.signals.markDirty();
     if (kind === 'drone_port') this.drones.spawnFor(b);
@@ -255,6 +281,7 @@ export class SimulationEngine {
     const idx = w.buildingList.indexOf(b);
     if (idx >= 0) w.buildingList.splice(idx, 1);
     refund(w, buildCostOf(b.kind));
+    this.listsDirty = true;
     this.power.markDirty();
     this.signals.markDirty();
     if (b.kind === 'drone_port') this.drones.removeFor(b.id);
@@ -412,8 +439,8 @@ export class SimulationEngine {
 
   // ---- 매장량 / 탐사 ----
 
-  explorationCost(resource: ResourceType): ItemStacks {
-    return explorationCost(this.world, resource);
+  explorationCost(resource: ResourceType, remaining?: number): ItemStacks {
+    return explorationCost(this.world, resource, remaining);
   }
 
   /**

@@ -9,8 +9,8 @@ import {
   DRONE_PORT_RANGE,
   DRONE_SLOW_SPEED,
   DRONE_SPEED,
-  ITEM_IDS,
 } from './registry';
+import { stackTotal } from './production';
 import type { BuildingEntity, DroneState, ItemId, WorldState } from './types';
 
 /**
@@ -23,12 +23,6 @@ import type { BuildingEntity, DroneState, ItemId, WorldState } from './types';
  * - 이동: 직선 비행, 비행 1틱당 에너지 1 소모, 에너지 0이면 저속 비행. 하역 후 귀환, 포트에서 충전(속도 × 전력 만족도).
  * - 대상 상자가 사라지면 작업을 취소하고 귀환한다(운반 중 화물은 소멸 — 철거 시 내부 아이템 소멸 정책과 동일).
  */
-
-function stackTotal(s: Partial<Record<ItemId, number>>): number {
-  let t = 0;
-  for (const id of ITEM_IDS) t += s[id] ?? 0;
-  return t;
-}
 
 function cheb(ax: number, ay: number, bx: number, by: number): number {
   return Math.max(Math.abs(ax - bx), Math.abs(ay - by));

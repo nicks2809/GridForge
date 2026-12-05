@@ -4,8 +4,8 @@ import { isSignalOff } from './signals';
 import { DX, DY, rotateCCW, rotateCW } from './types';
 import type { BuildingEntity, Direction, ItemId, WorldState } from './types';
 
-const VISITING = 1;
-const DONE = 2;
+/** 에포크 카운터 상한(도달 시 배열을 0으로 초기화해 32비트 부호 정수 오버플로우 방지) */
+const EPOCH_LIMIT = 0x7ffffff0;
 
 /**
  * 틱 단위 운송 해석기.
@@ -16,42 +16,62 @@ const DONE = 2;
  * - 빈 벨트/지하 입구로의 합류는 목표의 inputCursor 기준 라운드로빈으로 중재한다.
  */
 export class TransportSolver {
-  private readonly marks = new Map<number, number>();
+  /** 타일 인덱스별 방문 상태(visiting = epoch, done = epoch + 1, 미방문 < epoch) */
+  private marks: Int32Array = new Int32Array(0);
+  private epoch = 0;
+  private visiting = 0;
+  private done = 0;
   private readonly stack: BuildingEntity[] = [];
 
   constructor(private readonly world: WorldState) {}
 
   /** 1단계: 운송 노드 진행도 증가(신호로 정지된 노드는 제외) */
-  advance(): void {
+  advance(transports: readonly BuildingEntity[]): void {
     const w = this.world;
-    const list = w.buildingList;
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      if (b.item !== null && b.progress < 1 && isTransportKind(b.kind) && !isSignalOff(w, b)) {
+    const off = w.signalOff;
+    const width = w.width;
+    for (let i = 0; i < transports.length; i++) {
+      const b = transports[i]!;
+      if (b.item !== null && b.progress < 1 && (b.control === 0 || off[b.y * width + b.x] === 0)) {
         b.progress = Math.min(1, b.progress + BELT_SPEED);
       }
     }
   }
 
   /** 2단계: 진행도 1에 도달한 아이템 이송 */
-  resolveAll(): void {
-    this.marks.clear();
+  resolveAll(transports: readonly BuildingEntity[]): void {
+    const w = this.world;
+    const tiles = w.width * w.height;
+    if (this.marks.length !== tiles) {
+      this.marks = new Int32Array(tiles);
+      this.epoch = 0;
+    } else if (this.epoch >= EPOCH_LIMIT) {
+      this.marks.fill(0);
+      this.epoch = 0;
+    }
+    this.epoch += 2;
+    const visiting = this.epoch;
+    this.visiting = visiting;
+    this.done = visiting + 1;
     this.stack.length = 0;
-    const list = this.world.buildingList;
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      if (isTransportKind(b.kind) && !this.marks.has(b.id)) {
+    const marks = this.marks;
+    const width = w.width;
+    for (let i = 0; i < transports.length; i++) {
+      const b = transports[i]!;
+      if (marks[b.y * width + b.x]! < visiting) {
         this.resolve(b);
       }
     }
   }
 
   private resolve(b: BuildingEntity): void {
-    if (b.item === null || b.progress < 1 || isSignalOff(this.world, b)) {
-      this.marks.set(b.id, DONE);
+    const w = this.world;
+    const idx = b.y * w.width + b.x;
+    if (b.item === null || b.progress < 1 || (b.control !== 0 && w.signalOff[idx] === 1)) {
+      this.marks[idx] = this.done;
       return;
     }
-    this.marks.set(b.id, VISITING);
+    this.marks[idx] = this.visiting;
     this.stack.push(b);
     if (b.kind === 'splitter') {
       const left = rotateCCW(b.dir);
@@ -64,13 +84,13 @@ export class TransportSolver {
         b.splitterToggle = second === left ? 1 : 0;
       }
     } else if (b.kind === 'tunnel_in') {
-      const exit = tunnelPartner(this.world, b);
+      const exit = tunnelPartner(w, b);
       if (exit) this.tryPushTo(b, exit);
     } else {
       this.tryPushDir(b, b.dir);
     }
     this.stack.pop();
-    this.marks.set(b.id, DONE);
+    this.marks[idx] = this.done;
   }
 
   private tryPushDir(b: BuildingEntity, dir: Direction): boolean {
@@ -79,21 +99,22 @@ export class TransportSolver {
   }
 
   private tryPushTo(b: BuildingEntity, target: BuildingEntity): boolean {
+    const w = this.world;
     if (isTransportKind(target.kind)) {
-      const mark = this.marks.get(target.id);
-      if (mark === undefined) {
+      const mark = this.marks[target.y * w.width + target.x]!;
+      if (mark < this.visiting) {
         this.resolve(target);
         // 하류 해석 중 b가 순환 회전에 포함되어 이미 이동한 경우
-        if (this.marks.get(b.id) === DONE) return true;
-      } else if (mark === VISITING) {
+        if (this.marks[b.y * w.width + b.x] === this.done) return true;
+      } else if (mark === this.visiting) {
         return this.rotateCycle(target);
       }
     }
 
     const item = b.item;
     if (item === null) return false;
-    if (!mayFeed(this.world, b, target, this.marks)) return false;
-    if (acceptItem(this.world, target, item, b.x, b.y)) {
+    if (!mayFeed(w, b, target, this.marks, this.visiting)) return false;
+    if (acceptItem(w, target, item, b.x, b.y)) {
       b.item = null;
       b.progress = 0;
       return true;
@@ -122,10 +143,12 @@ export class TransportSolver {
       this.stack[i]!.item = this.stack[i - 1]!.item;
     }
     target.item = carry;
+    const width = this.world.width;
+    const done = this.done;
     for (let i = start; i < this.stack.length; i++) {
       const node = this.stack[i]!;
       node.progress = 0;
-      this.marks.set(node.id, DONE);
+      this.marks[node.y * width + node.x] = done;
     }
     return true;
   }
@@ -200,11 +223,11 @@ function outputsInto(n: BuildingEntity, target: BuildingEntity): boolean {
  * - 운송 단계(marks 존재): 아직 해석되지 않은 준비된 운송 노드 + 출력 버퍼 보유 설비
  * - 배출 단계(marks = null): 출력 버퍼 보유 설비만
  */
-function isReadyFeeder(world: WorldState, n: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
+function isReadyFeeder(world: WorldState, n: BuildingEntity, target: BuildingEntity, marks: Int32Array | null, visiting: number): boolean {
   if (!outputsInto(n, target)) return false;
   if (isSignalOff(world, n)) return false; // 정지된 공급원은 이번 틱 이송하지 않으므로 양보 대상 아님
   if (isTransportKind(n.kind)) {
-    if (marks === null || marks.has(n.id)) return false;
+    if (marks === null || marks[n.y * world.width + n.x]! >= visiting) return false;
     return n.item !== null && n.progress >= 1;
   }
   return isOutputKind(n.kind) && peekOutput(n) !== null;
@@ -214,7 +237,7 @@ function isReadyFeeder(world: WorldState, n: BuildingEntity, target: BuildingEnt
  * 라운드로빈 합류 중재: 빈 벨트/지하 입구에 대해 inputCursor부터 순회하여
  * src보다 앞선 순번의 준비된 공급원이 있으면 양보(false)한다.
  */
-function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity, marks: Map<number, number> | null): boolean {
+function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity, marks: Int32Array | null, visiting: number): boolean {
   if ((!isBeltLike(target.kind) && target.kind !== 'tunnel_in') || target.item !== null) return true;
   const srcSide = sideOf(target, src.x, src.y);
   if (srcSide < 0) return true;
@@ -223,7 +246,7 @@ function mayFeed(world: WorldState, src: BuildingEntity, target: BuildingEntity,
     if (side === target.dir) continue;
     if (side === srcSide) return true;
     const n = buildingAt(world, target.x + DX[side]!, target.y + DY[side]!);
-    if (n && n !== src && isReadyFeeder(world, n, target, marks)) return false;
+    if (n && n !== src && isReadyFeeder(world, n, target, marks, visiting)) return false;
   }
   return true;
 }
@@ -290,6 +313,6 @@ export function acceptItem(
 export function pushToFront(world: WorldState, b: BuildingEntity, item: ItemId): boolean {
   const target = buildingAt(world, b.x + DX[b.dir]!, b.y + DY[b.dir]!);
   if (!target) return false;
-  if (!mayFeed(world, b, target, null)) return false;
+  if (!mayFeed(world, b, target, null, 0)) return false;
   return acceptItem(world, target, item, b.x, b.y);
 }

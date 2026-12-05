@@ -18,7 +18,7 @@ import {
 } from '../sim/registry';
 import { MACHINE_STATUS_LABELS, MachineStatus, deliveryHistory, deliveryRatePerMinute, stackTotal } from '../sim/production';
 import { formatCost, researchFraction, researchStatus } from '../sim/research';
-import { totalRemaining } from '../sim/deposits';
+import { remainingByResource } from '../sim/deposits';
 import { sensorReads } from '../sim/signals';
 import type { ResearchStatus } from '../sim/research';
 import type { SimulationEngine } from '../sim/engine';
@@ -406,11 +406,12 @@ export class Hud {
   }
 
   private updateExplore(engine: SimulationEngine): void {
+    const totals = remainingByResource(engine.world);
     for (const res of EXPLORE_RESOURCES) {
       const row = this.exploreRows.get(res)!;
-      const left = totalRemaining(engine.world, res);
+      const left = totals[res];
       row.left.textContent = left >= 10000 ? `${(left / 1000).toFixed(0)}k` : String(left);
-      const cost = engine.explorationCost(res);
+      const cost = engine.explorationCost(res, left);
       const free = Object.keys(cost).length === 0;
       const shortage = engine.shortageOf(cost);
       row.btn.disabled = shortage !== null;

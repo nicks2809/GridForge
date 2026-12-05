@@ -22,19 +22,26 @@ import { minableResourceAt, recordMining } from './deposits';
 import { isSignalOff } from './signals';
 import type { BuildingEntity, ItemId, ItemStacks, WorldState } from './types';
 
+/** 로컬 참조 캐시(핫루프 내 모듈 getter 접근 제거) */
+const IDS = ITEM_IDS;
+const IDS_LEN = IDS.length;
+
 function count(stacks: ItemStacks, id: ItemId): number {
   return stacks[id] ?? 0;
 }
 
 function add(stacks: ItemStacks, id: ItemId, n: number): void {
-  const next = count(stacks, id) + n;
+  const next = (stacks[id] ?? 0) + n;
   if (next <= 0) delete stacks[id];
   else stacks[id] = next;
 }
 
 export function stackTotal(stacks: ItemStacks): number {
   let total = 0;
-  for (const id of ITEM_IDS) total += count(stacks, id);
+  for (const k in stacks) {
+    const n = stacks[k as ItemId];
+    if (n !== undefined) total += n;
+  }
   return total;
 }
 
@@ -133,11 +140,11 @@ export function rollStats(world: WorldState): void {
   const stats = world.stats;
   if (world.tick % STATS_BUCKET_TICKS === 0) {
     stats.bucketIndex = (stats.bucketIndex + 1) % STATS_BUCKET_COUNT;
-    for (const id of ITEM_IDS) stats.buckets[id][stats.bucketIndex] = 0;
+    for (let i = 0; i < IDS_LEN; i++) stats.buckets[IDS[i]!][stats.bucketIndex] = 0;
   }
   if (world.tick % STATS_HISTORY_TICKS === 0) {
     stats.historyIndex = (stats.historyIndex + 1) % STATS_HISTORY_COUNT;
-    for (const id of ITEM_IDS) stats.history[id][stats.historyIndex] = 0;
+    for (let i = 0; i < IDS_LEN; i++) stats.history[IDS[i]!][stats.historyIndex] = 0;
   }
 }
 
@@ -160,11 +167,16 @@ function ensureFuel(b: BuildingEntity): boolean {
 }
 
 function canStart(b: BuildingEntity, recipe: RecipeSpec): boolean {
-  for (const id of ITEM_IDS) {
-    const need = recipe.inputs[id];
-    if (need !== undefined && count(b.input, id) < need) return false;
-    const out = recipe.outputs[id];
-    if (out !== undefined && count(b.output, id) + out > MACHINE_OUTPUT_CAP) return false;
+  const inp = b.input;
+  const outp = b.output;
+  const rIn = recipe.inputs;
+  const rOut = recipe.outputs;
+  for (let i = 0; i < IDS_LEN; i++) {
+    const id = IDS[i]!;
+    const need = rIn[id];
+    if (need !== undefined && (inp[id] ?? 0) < need) return false;
+    const out = rOut[id];
+    if (out !== undefined && (outp[id] ?? 0) + out > MACHINE_OUTPUT_CAP) return false;
   }
   return true;
 }
@@ -203,7 +215,8 @@ export function tickMachine(b: BuildingEntity, speed = 1): void {
       b.active = false;
       return;
     }
-    for (const id of ITEM_IDS) {
+    for (let i = 0; i < IDS_LEN; i++) {
+      const id = IDS[i]!;
       const need = recipe.inputs[id];
       if (need !== undefined) add(b.input, id, -need);
     }
@@ -215,7 +228,8 @@ export function tickMachine(b: BuildingEntity, speed = 1): void {
   b.progress += speed;
   b.active = true;
   if (b.progress >= recipe.ticks) {
-    for (const id of ITEM_IDS) {
+    for (let i = 0; i < IDS_LEN; i++) {
+      const id = IDS[i]!;
       const out = recipe.outputs[id];
       if (out !== undefined) add(b.output, id, out);
     }
@@ -232,7 +246,8 @@ function resourceUnder(world: WorldState, b: BuildingEntity): ItemId | null {
  * @param speed 이번 틱 진행 배율(전기 채굴기 = 기본 속도 × 전력 만족도)
  */
 export function tickMiner(world: WorldState, b: BuildingEntity, speed = 1): void {
-  const resource = resourceUnder(world, b);
+  const idx = b.y * world.width + b.x;
+  const resource = minableResourceAt(world, idx);
   if (!resource || speed <= 0) {
     b.active = false;
     return;
@@ -246,14 +261,17 @@ export function tickMiner(world: WorldState, b: BuildingEntity, speed = 1): void
   if (b.cooldown >= MINER_INTERVAL) {
     b.cooldown = 0;
     add(b.output, resource, 1);
-    recordMining(world, b.y * world.width + b.x);
+    recordMining(world, idx);
   }
 }
 
 /** 출력 버퍼에서 다음 배출 대상 아이템(레지스트리 순서 우선) */
 export function peekOutput(b: BuildingEntity): ItemId | null {
-  for (const id of ITEM_IDS) {
-    if (count(b.output, id) > 0) return id;
+  const out = b.output;
+  for (let i = 0; i < IDS_LEN; i++) {
+    const id = IDS[i]!;
+    const n = out[id];
+    if (n !== undefined && n > 0) return id;
   }
   return null;
 }

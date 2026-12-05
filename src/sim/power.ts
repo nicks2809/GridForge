@@ -42,6 +42,8 @@ export class PowerSystem {
   private dirty = true;
   private gridList: PowerGrid[] = [];
   private readonly gridByBuilding = new Map<number, PowerGrid>();
+  /** 타일 인덱스 → gridList 인덱스(-1 = 미연결, satisfactionOf 핫패스용) */
+  private gridIndexByTile: Int32Array = new Int32Array(0);
   private readonly parent = new Map<number, number>();
   private unconnected: BuildingEntity[] = [];
   /** 망에 연결되지 않은 발전기(연소하지 않음) */
@@ -86,8 +88,8 @@ export class PowerSystem {
 
   /** 소비 설비의 현재 만족도(미연결 = 0) */
   satisfactionOf(b: BuildingEntity): number {
-    const g = this.gridByBuilding.get(b.id);
-    return g ? g.satisfaction : 0;
+    const gi = this.gridIndexByTile[b.y * this.world.width + b.x];
+    return gi !== undefined && gi >= 0 ? this.gridList[gi]!.satisfaction : 0;
   }
 
   private ensureBuilt(): void {
@@ -128,6 +130,9 @@ export class PowerSystem {
     this.dirty = false;
     this.parent.clear();
     this.gridByBuilding.clear();
+    const tiles = w.width * w.height;
+    if (this.gridIndexByTile.length !== tiles) this.gridIndexByTile = new Int32Array(tiles);
+    this.gridIndexByTile.fill(-1);
     this.gridList = [];
     this.unconnected = [];
     this.idleGenerators = [];
@@ -154,16 +159,21 @@ export class PowerSystem {
       }
     }
     const byRoot = new Map<number, PowerGrid>();
+    const idxByRoot = new Map<number, number>();
     for (const p of poles) {
       const root = this.find(p.id);
       let g = byRoot.get(root);
-      if (!g) {
+      let gi = idxByRoot.get(root);
+      if (!g || gi === undefined) {
+        gi = this.gridList.length;
         g = { id: root, poles: [], generators: [], consumers: [], supply: 0, demand: 0, satisfaction: 1 };
         byRoot.set(root, g);
+        idxByRoot.set(root, gi);
         this.gridList.push(g);
       }
       g.poles.push(p);
       this.gridByBuilding.set(p.id, g);
+      this.gridIndexByTile[p.y * w.width + p.x] = gi;
     }
 
     const sr = POLE_SUPPLY_RADIUS;
@@ -177,8 +187,10 @@ export class PowerSystem {
           if (p && (best === null || p.id < best.id)) best = p;
         }
       }
-      const g = best ? byRoot.get(this.find(best.id)) : undefined;
-      if (!g) {
+      const root = best ? this.find(best.id) : -1;
+      const g = root >= 0 ? byRoot.get(root) : undefined;
+      const gi = root >= 0 ? idxByRoot.get(root) : undefined;
+      if (!g || gi === undefined) {
         if (isGen) this.idleGenerators.push(b);
         else this.unconnected.push(b);
         continue;
@@ -186,6 +198,7 @@ export class PowerSystem {
       if (isGen) g.generators.push(b);
       else g.consumers.push(b);
       this.gridByBuilding.set(b.id, g);
+      this.gridIndexByTile[b.y * w.width + b.x] = gi;
     }
   }
 

@@ -56,9 +56,30 @@ export function totalRemaining(world: WorldState, resource: ResourceType): numbe
   return total;
 }
 
+/** 전 자원 종류의 맵 전체 잔여 매장량을 1회 스캔으로 집계한다(HUD 갱신용). */
+export function remainingByResource(world: WorldState): Record<ResourceType, number> {
+  let iron = 0;
+  let copper = 0;
+  let coal = 0;
+  const res = world.resources;
+  const cap = world.depositCap;
+  const mined = world.mined;
+  const n = world.width * world.height;
+  for (let i = 0; i < n; i++) {
+    const code = res[i]!;
+    if (code === 0) continue;
+    const rem = cap[i]! - mined[i]!;
+    if (rem <= 0) continue;
+    if (code === 1) iron += rem;
+    else if (code === 2) copper += rem;
+    else if (code === 3) coal += rem;
+  }
+  return { iron_ore: iron, copper_ore: copper, coal };
+}
+
 /** 다음 탐사 비용(해당 자원 잔여 매장량이 0이면 무료 — 고갈 소프트락 방지) */
-export function explorationCost(world: WorldState, resource: ResourceType): ItemStacks {
-  if (totalRemaining(world, resource) === 0) return {};
+export function explorationCost(world: WorldState, resource: ResourceType, remaining?: number): ItemStacks {
+  if ((remaining ?? totalRemaining(world, resource)) === 0) return {};
   return { iron_plate: EXPLORE_BASE_COST + EXPLORE_COST_STEP * world.explorations.length };
 }
 

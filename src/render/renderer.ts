@@ -155,6 +155,12 @@ function hash2(x: number, y: number): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
+function createSimpleBuckets(): Record<BuildingKind, BuildingEntity[]> {
+  const out = {} as Record<BuildingKind, BuildingEntity[]>;
+  for (let i = 0; i < SIMPLE_KINDS.length; i++) out[SIMPLE_KINDS[i]!] = [];
+  return out;
+}
+
 /**
  * Canvas2D 절차적 렌더러.
  * 월드 좌표(타일 단위)로 setTransform 후 그리며, 프레임 루프 내 객체 할당을 피한다.
@@ -172,6 +178,10 @@ export class Renderer {
   /** setLineDash 인자 재사용(프레임 할당 방지) */
   private readonly dash: number[] = [0.15, 0.12];
   private readonly noDash: number[] = [];
+  /** 프레임당 포트별 대기 드론 수 집계 캐시(할당 방지) */
+  private readonly dockedByPort = new Map<number, number>();
+  /** 저배율 일괄 렌더링용 종류별 버킷(할당 방지) */
+  private readonly simpleBuckets = createSimpleBuckets();
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -327,6 +337,13 @@ export class Renderer {
     // 건물(상세: 벨트는 일괄 경로 → 나머지 개별 / 저배율: 종류별 일괄 사각형)
     const t = world.tick + alpha;
     if (detail) {
+      const docked = this.dockedByPort;
+      docked.clear();
+      const ds = world.drones;
+      for (let i = 0; i < ds.length; i++) {
+        const d = ds[i]!;
+        if (d.phase === 0) docked.set(d.port, (docked.get(d.port) ?? 0) + 1);
+      }
       this.drawBeltsBatch(list, world.signalOff, world.width, x0, y0, x1, y1, t, px);
       for (let i = 0; i < list.length; i++) {
         const b = list[i]!;
@@ -517,9 +534,7 @@ export class Renderer {
         break;
       case 'drone_port': {
         // 대기 드론 수(패드 위 점)
-        let docked = 0;
-        const ds = engine.world.drones;
-        for (let i = 0; i < ds.length; i++) if (ds[i]!.port === b.id && ds[i]!.phase === 0) docked++;
+        const docked = this.dockedByPort.get(b.id) ?? 0;
         ctx.fillStyle = COLORS.drone;
         for (let k = 0; k < docked && k < 4; k++) ctx.fillRect(b.x + 0.2 + k * 0.17, b.y + 0.76, 0.1, 0.1);
         break;
@@ -624,19 +639,29 @@ export class Renderer {
     else this.ctx.lineTo(cx + wx, cy + wy);
   }
 
-  /** 저배율: 건물 종류별 일괄 사각형 */
+  /** 저배율: 전체 건물을 1회 순회해 종류별 버킷에 담은 뒤 일괄 사각형으로 그린다 */
   private drawSimpleBatch(list: readonly BuildingEntity[], x0: number, y0: number, x1: number, y1: number): void {
     const ctx = this.ctx;
+    const buckets = this.simpleBuckets;
+    for (let k = 0; k < SIMPLE_KINDS.length; k++) buckets[SIMPLE_KINDS[k]!].length = 0;
+    for (let i = 0; i < list.length; i++) {
+      const b = list[i]!;
+      const spec = BUILDINGS[b.kind];
+      if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
+      buckets[b.kind].push(b);
+    }
     for (let k = 0; k < SIMPLE_KINDS.length; k++) {
       const kind = SIMPLE_KINDS[k]!;
+      const bucket = buckets[kind];
+      if (bucket.length === 0) continue;
+      const spec = BUILDINGS[kind];
+      const w = spec.width - 0.16;
+      const h = spec.height - 0.16;
       ctx.fillStyle = SIMPLE_COLORS[kind];
       ctx.beginPath();
-      for (let i = 0; i < list.length; i++) {
-        const b = list[i]!;
-        if (b.kind !== kind) continue;
-        const spec = BUILDINGS[kind];
-        if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
-        ctx.rect(b.x + 0.08, b.y + 0.08, spec.width - 0.16, spec.height - 0.16);
+      for (let i = 0; i < bucket.length; i++) {
+        const b = bucket[i]!;
+        ctx.rect(b.x + 0.08, b.y + 0.08, w, h);
       }
       ctx.fill();
     }
