@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { beltLoop, newEngine, setResource } from './helpers';
+import { beltLoop, buildTenThousand, newEngine, setResource } from './helpers';
 
 describe('benchmark', () => {
   it('500+ 활성 벨트/설비 × 200틱: 처리 시간 상한 및 아이템 보존', () => {
@@ -59,5 +59,31 @@ describe('benchmark', () => {
     const mined = e.countHeldItems() - 18 * 5 + e.world.buildingList.filter((b) => b.kind === 'generator').reduce((s, b) => s + (5 - (b.input.coal ?? 0)), 0);
     expect(mined).toBeGreaterThan(0);
     expect(elapsed).toBeLessThan(2000);
+  });
+
+  it('완료 기준: 1만 건물(128×128, 전력·제련·신호·드론 혼합)이 20TPS 예산 안에서 동작한다', () => {
+    const e = buildTenThousand(20261204);
+    const n = e.world.buildingList.length;
+    expect(n).toBeGreaterThanOrEqual(10_000);
+    e.stepMany(40); // 워밍업(JIT·초기 배정)
+    const heldBefore = e.countHeldItems();
+    const samples: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      const t0 = performance.now();
+      e.step();
+      samples.push(performance.now() - t0);
+    }
+    samples.sort((a, b) => a - b);
+    const mean = samples.reduce((s, v) => s + v, 0) / samples.length;
+    const p95 = samples[Math.floor(samples.length * 0.95)]!;
+    // eslint-disable-next-line no-console
+    console.log(
+      `[benchmark] 10k: ${n} buildings, ${e.world.drones.length} drones, ${e.signals.networkCount} signal nets x 200 ticks: mean ${mean.toFixed(2)} ms/tick, p95 ${p95.toFixed(2)} ms (budget ${(1000 / 20).toFixed(0)} ms)`,
+    );
+    // 활동 검증: 드론 비행·생산이 실제로 일어나고 있다
+    expect(e.world.drones.some((d) => d.phase !== 0)).toBe(true);
+    expect(e.countHeldItems()).not.toBe(heldBefore);
+    // 20TPS 틱 예산(50ms)의 50% 이내(렌더링 여유 확보)
+    expect(mean).toBeLessThan(25);
   });
 });

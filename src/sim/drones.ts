@@ -159,52 +159,53 @@ export class DroneSystem {
     }
     if (idle.length === 0) return;
     const used = new Set<number>();
+    const availOf = (p: BuildingEntity, item: ItemId): number => (p.output[item] ?? 0) - (reserved.get(p.id)?.[item] ?? 0);
 
     for (const r of requesters) {
       const item = r.filter!;
       const inc = incoming.get(r.id) ?? 0;
       const room = CHEST_CAPACITY - stackTotal(r.output) - inc;
       let need = Math.min(r.amount - (r.output[item] ?? 0) - inc, room);
-      while (need > 0) {
-        let bestP: BuildingEntity | null = null;
-        let bestD: DroneState | null = null;
-        let bestPd = Infinity;
-        for (const p of providers) {
-          const avail = (p.output[item] ?? 0) - (reserved.get(p.id)?.[item] ?? 0);
-          if (avail <= 0) continue;
-          const pd = dist2(p.x, p.y, r.x, r.y);
-          if (pd > bestPd) continue;
-          // 이 공급 상자에 가장 가까운 유휴 드론(포트 반경 안에 두 상자 모두 포함)
-          let cand: DroneState | null = null;
-          let cd = Infinity;
-          for (const { d, port } of idle) {
-            if (used.has(d.id)) continue;
-            if (cheb(port.x, port.y, p.x, p.y) > DRONE_PORT_RANGE || cheb(port.x, port.y, r.x, r.y) > DRONE_PORT_RANGE) continue;
-            const dd = dist2(d.x, d.y, p.x + 0.5, p.y + 0.5);
-            if (dd < cd) {
-              cd = dd;
-              cand = d;
-            }
-          }
-          if (!cand) continue;
-          if (pd < bestPd || (pd === bestPd && (bestP === null || p.id < bestP.id))) {
-            bestP = p;
-            bestD = cand;
-            bestPd = pd;
+      if (need <= 0) continue;
+      // 이 요청 상자를 반경에 포함하는 포트의 유휴 드론
+      const elig = idle.filter(({ d, port }) => !used.has(d.id) && cheb(port.x, port.y, r.x, r.y) <= DRONE_PORT_RANGE);
+      if (elig.length === 0) continue;
+      // 후보 공급 상자: 같은 포트 반경에 함께 들 수 있는 거리(Chebyshev ≤ 2R), 거리·id 오름차순
+      const cands = providers.filter((p) => cheb(p.x, p.y, r.x, r.y) <= 2 * DRONE_PORT_RANGE && availOf(p, item) > 0);
+      cands.sort((a, b) => dist2(a.x, a.y, r.x, r.y) - dist2(b.x, b.y, r.x, r.y) || a.id - b.id);
+      let ci = 0;
+      while (need > 0 && ci < cands.length) {
+        const p = cands[ci]!;
+        const avail = availOf(p, item);
+        if (avail <= 0) {
+          ci++;
+          continue;
+        }
+        // 이 공급 상자에 가장 가까운 유휴 드론(포트 반경 안에 두 상자 모두 포함, 동률은 드론 id 순)
+        let cand: DroneState | null = null;
+        let cd = Infinity;
+        for (const { d, port } of elig) {
+          if (used.has(d.id) || cheb(port.x, port.y, p.x, p.y) > DRONE_PORT_RANGE) continue;
+          const dd = dist2(d.x, d.y, p.x + 0.5, p.y + 0.5);
+          if (dd < cd) {
+            cd = dd;
+            cand = d;
           }
         }
-        if (!bestP || !bestD) break;
-        const avail = (bestP.output[item] ?? 0) - (reserved.get(bestP.id)?.[item] ?? 0);
+        if (!cand) {
+          ci++;
+          continue;
+        }
         const n = Math.min(need, avail, DRONE_CAPACITY);
-        bestD.phase = 1;
-        bestD.src = bestP.id;
-        bestD.dst = r.id;
-        bestD.item = item;
-        bestD.count = n;
-        used.add(bestD.id);
-        const res = reserved.get(bestP.id) ?? {};
+        cand.phase = 1;
+        cand.src = p.id;
+        cand.dst = r.id;
+        cand.item = item;
+        cand.count = n;
+        used.add(cand.id);
+        const res = reserved.get(p.id) ?? {};
         res[item] = (res[item] ?? 0) + n;
-        reserved.set(bestP.id, res);
+        reserved.set(p.id, res);
         need -= n;
       }
     }

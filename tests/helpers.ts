@@ -125,3 +125,79 @@ export function buildRealTerrainPowered(engine: SimulationEngine): void {
   }
   throw new Error('iron tile not found');
 }
+
+/**
+ * 128×128 헤드리스 월드에 1만 건물 이상을 배치한다(자원 타일은 테스트 전용 지정).
+ * 3행 단위 띠 4종을 순환: A 전력(전기 채굴기 → 벨트 → 상자, 전신주·발전기) / B 제련(채굴기 → 용광로 → 벨트 → 상자)
+ * C 신호(채굴기 → 센서 섞인 벨트, 신호선·게이트로 벨트 on/off) / D 드론(공급·요청 상자 + 포트, 전신주·발전기)
+ */
+export function buildTenThousand(seed: number): SimulationEngine {
+  const e = SimulationEngine.create(seed, { width: 128, height: 128 });
+  const W = 128;
+  const must = (kind: Parameters<SimulationEngine['place']>[0], x: number, y: number, dir: 0 | 1 | 2 | 3) => {
+    if (e.getBuildingAt(x, y)) return;
+    const r = e.place(kind, x, y, dir);
+    if (!r.ok) throw new Error(`${kind} @${x},${y}: ${r.reason}`);
+  };
+  const free = (x: number, y: number) => e.getBuildingAt(x, y) === null;
+  let band = 0;
+  for (let y = 1; y + 2 < W - 1; y += 3, band++) {
+    const type = band % 4;
+    const x0 = 1;
+    const x1 = W - 2; // 마지막 열은 상자
+    const hubRows = y + 2 >= 60 && y <= 66; // 허브(63..64) 행 회피
+    for (let x = x0; x < x1; x++) {
+      if (hubRows && x >= 58 && x <= 69) continue;
+      if (type === 0) {
+        setResource(e, x, y, 'copper_ore');
+        must('electric_miner', x, y, 2);
+        must('belt', x, y + 1, 1);
+        if (x % 4 === 1) must('pole', x, y + 2, 0);
+        else if (x % 16 === 3) {
+          must('generator', x, y + 2, 0);
+          for (let i = 0; i < 5; i++) e.insertItem(x, y + 2, 'coal');
+        }
+      } else if (type === 1) {
+        setResource(e, x, y, 'iron_ore');
+        must('miner', x, y, 2);
+        must('furnace', x, y + 1, 2);
+        for (let i = 0; i < 5; i++) e.insertItem(x, y + 1, 'coal');
+        must('belt', x, y + 2, 1);
+      } else if (type === 2) {
+        setResource(e, x, y, 'coal');
+        must('miner', x, y, 2);
+        must(x % 8 === 0 ? 'belt_sensor' : 'belt', x, y + 1, 1);
+        e.placeWire(x, y + 1);
+        e.placeWire(x, y + 2);
+        if (x % 16 === 8) {
+          must('logic_gate', x, y + 2, 2);
+          e.configure(x, y + 2, { gateOp: 'lt', amount: 2 });
+        }
+        if (x % 8 === 4) e.configure(x, y + 1, { control: 2 });
+      } else {
+        const m = x % 6;
+        if (m === 0) {
+          must('provider_chest', x, y, 0);
+          for (let i = 0; i < 48; i++) e.insertItem(x, y, 'iron_plate');
+        } else if (m === 3) {
+          must('requester_chest', x, y, 2);
+          e.configure(x, y, { filter: 'iron_plate', amount: 24 });
+        } else if (m === 1 || m === 4) {
+          if (free(x, y + 1)) must('belt', x, y + 1, 1);
+        } else if (x % 12 === 2) {
+          must('drone_port', x, y, 0);
+        } else {
+          must('chest', x, y, 0);
+        }
+        if (x % 4 === 1) must('pole', x, y + 2, 0);
+        else if (x % 16 === 3) {
+          must('generator', x, y + 2, 0);
+          for (let i = 0; i < 5; i++) e.insertItem(x, y + 2, 'coal');
+        } else if (free(x, y + 2)) must('belt', x, y + 2, 1);
+      }
+    }
+    // 띠 끝 상자(벨트 종단)
+    for (let dy = 0; dy < 3; dy++) if (free(x1, y + dy)) must('chest', x1, y + dy, 1);
+  }
+  return e;
+}
