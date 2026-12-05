@@ -1,6 +1,6 @@
 import { BUILDINGS } from '../sim/registry';
 import { rotateCW } from '../sim/types';
-import { captureBlueprint, planPaste, rotateBlueprint } from '../sim/blueprint';
+import { BLUEPRINT_MAX_SIZE, captureBlueprint, planPaste, rotateBlueprint } from '../sim/blueprint';
 import type { Blueprint } from '../sim/blueprint';
 import type { CommandHistory } from '../sim/history';
 import type { SimulationEngine } from '../sim/engine';
@@ -436,6 +436,11 @@ export class InputController {
       this.cb.onToast('선택 영역에 복사할 건물이 없습니다.');
       return;
     }
+    if (bp.width > BLUEPRINT_MAX_SIZE || bp.height > BLUEPRINT_MAX_SIZE) {
+      this.cb.onToast(`청사진 최대 크기(${BLUEPRINT_MAX_SIZE}×${BLUEPRINT_MAX_SIZE})를 초과했습니다.`);
+      this.cb.onSound?.('error');
+      return;
+    }
     this.setPaste(bp);
     this.cb.onToast(`청사진 복사: 건물 ${bp.entries.length}개 (클릭 붙여넣기 · R 회전 · Esc/우클릭 취소)`);
   }
@@ -623,5 +628,16 @@ export class InputController {
       this.state.paste = null;
     }
     this.cb.onChange();
+  }
+
+  /** 현재 선택된 도구가 잠겼으면 해제한다(샌드박스 해제 시 호출) */
+  clearLockedTool(): void {
+    const tool = this.state.tool;
+    const engine = this.getEngine();
+    if (tool === 'wire') {
+      if (!engine.isWireUnlocked()) this.setTool(null);
+      return;
+    }
+    if (isBuildTool(tool) && !engine.isUnlocked(tool)) this.setTool(null);
   }
 }

@@ -34,7 +34,10 @@ describe('deposits (유한 매장량 · 탐사)', () => {
     expect(e.statusOf(miner)).toBe(MachineStatus.NO_RESOURCE);
     e.setSandbox(true);
     expect(e.remove(5, 5)).toBe(true);
-    expect(e.canPlace('miner', 5, 5).ok).toBe(false); // 고갈 타일
+    const depFail = e.canPlace('miner', 5, 5);
+    expect(depFail).toEqual({ ok: false, reason: '고갈된 자원 타일에는 채굴기를 설치할 수 없습니다.' });
+    setResource(e, 4, 5, null);
+    expect(e.canPlace('miner', 4, 5)).toEqual({ ok: false, reason: '채굴기는 자원 타일 위에만 설치할 수 있습니다.' });
   });
 
   it('샌드박스는 채굴량을 누적하지 않는다(무한 매장량)', () => {

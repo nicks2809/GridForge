@@ -129,6 +129,7 @@ export class SignalSystem {
     }
     this.netCount = nets;
     if (this.values.length !== nets) this.values = new Int32Array(nets);
+    else this.values.fill(0);
   }
 
   private netAtIdx(x: number, y: number): number {
@@ -144,10 +145,7 @@ export class SignalSystem {
     const off = w.signalOff;
     for (let i = 0; i < this.offTiles.length; i++) off[this.offTiles[i]!] = 0;
     this.offTiles.length = 0;
-    if (this.netCount === 0 && this.controlled.length === 0) {
-      for (const g of this.gates) g.signal = 0;
-      return;
-    }
+    if (this.netCount === 0 && this.controlled.length === 0 && this.gates.length === 0) return;
     const values = this.values;
     values.fill(0);
     for (let i = 0; i < this.sensors.length; i++) {

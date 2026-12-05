@@ -14,6 +14,7 @@ import {
 } from '../sim/registry';
 import { MachineStatus } from '../sim/production';
 import { sensorReads } from '../sim/signals';
+import { DX, DY } from '../sim/types';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
 import type { InteractionState, Tool } from '../input/controller';
@@ -326,7 +327,7 @@ export class Renderer {
     // 건물(상세: 벨트는 일괄 경로 → 나머지 개별 / 저배율: 종류별 일괄 사각형)
     const t = world.tick + alpha;
     if (detail) {
-      this.drawBeltsBatch(list, x0, y0, x1, y1, t, px);
+      this.drawBeltsBatch(list, world.signalOff, world.width, x0, y0, x1, y1, t, px);
       for (let i = 0; i < list.length; i++) {
         const b = list[i]!;
         if (b.kind === 'belt' && b.control === 0) continue;
@@ -359,7 +360,8 @@ export class Renderer {
       const b = list[i]!;
       if (b.item === null || !isTransportKind(b.kind)) continue;
       if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
-      const p = b.progress < 1 ? Math.min(1, b.progress + BELT_SPEED * alpha) : 1;
+      const stopped = b.control !== 0 && world.signalOff[b.y * world.width + b.x] === 1;
+      const p = !stopped && b.progress < 1 ? Math.min(1, b.progress + BELT_SPEED * alpha) : Math.min(1, b.progress);
       // 지하 입구는 타일 중앙에서 사라지도록 절반까지만 이동
       const off = b.kind === 'tunnel_in' ? (p - 1) * 0.5 : p - 0.5;
       const cx = b.x + 0.5 + (b.dir === 1 ? off : b.dir === 3 ? -off : 0);
@@ -511,7 +513,7 @@ export class Renderer {
         this.drawLamp(b.x + 0.5, b.y + 0.5, sensorReads(b));
         break;
       case 'logic_gate':
-        this.drawLamp(b.x + 0.5, b.y + 0.2, b.signal > 0);
+        this.drawLamp(b.x + 0.5 + DX[b.dir]! * 0.28, b.y + 0.5 + DY[b.dir]! * 0.28, b.signal > 0);
         break;
       case 'drone_port': {
         // 대기 드론 수(패드 위 점)
@@ -547,7 +549,17 @@ export class Renderer {
    * 보이는 벨트·벨트 센서 바탕을 일괄 경로 3개(바탕·테두리·쉐브론)로 그린다.
    * 개별 save/rotate/clip을 피해 대형 공장에서도 래스터 비용을 낮춘다(타일 경계를 넘는 쉐브론은 생략).
    */
-  private drawBeltsBatch(list: readonly BuildingEntity[], x0: number, y0: number, x1: number, y1: number, t: number, px: number): void {
+  private drawBeltsBatch(
+    list: readonly BuildingEntity[],
+    signalOff: Uint8Array,
+    width: number,
+    x0: number,
+    y0: number,
+    x1: number,
+    y1: number,
+    t: number,
+    px: number,
+  ): void {
     const ctx = this.ctx;
     ctx.fillStyle = COLORS.beltBase;
     ctx.beginPath();
@@ -579,10 +591,11 @@ export class Renderer {
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
       if (!beltVisible(b, x0, y0, x1, y1)) continue;
+      const bp = b.control !== 0 && signalOff[b.y * width + b.x] === 1 ? 0 : phase;
       const cx = b.x + 0.5;
       const cy = b.y + 0.5;
       for (let k = 0; k < 3; k++) {
-        const yy = 0.75 - k * 0.5 - phase;
+        const yy = 0.75 - k * 0.5 - bp;
         if (yy - 0.06 < -0.44 || yy + 0.1 > 0.44) continue;
         this.chevronPoint(cx, cy, b.dir, -0.2, yy + 0.1, true);
         this.chevronPoint(cx, cy, b.dir, 0, yy - 0.06, false);

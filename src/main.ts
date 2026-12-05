@@ -91,6 +91,7 @@ class App {
         if (sel && !this.history.setRecipe(sel.x, sel.y, r)) {
           const lock = r ? this.engine.recipeLockReason(r) : null;
           this.hud.toast(lock ?? '제작 중이거나 다른 재료가 남아 있어 레시피를 바꿀 수 없습니다.');
+          this.sound.play('error');
         }
         this.markDirty();
       },
@@ -104,13 +105,17 @@ class App {
       },
       onRemoveSelected: () => {
         const sel = this.selected();
-        if (sel && this.history.remove(sel.x, sel.y)) this.state.selectedId = null;
+        if (sel && this.history.remove(sel.x, sel.y)) {
+          this.state.selectedId = null;
+          this.sound.play('remove');
+        }
         this.markDirty();
       },
       onUndo: () => this.controller.undo(),
       onRedo: () => this.controller.redo(),
       onSandbox: (on) => {
         this.engine.setSandbox(on);
+        this.controller.clearLockedTool();
         this.hud.toast(on ? '샌드박스 켬: 건설 비용·연구 해금을 무시하고 채굴량을 누적하지 않습니다.' : '샌드박스 끔: 허브 재고로 건설하고 연구로 해금합니다.', 2600);
         this.controller.refreshPaste();
         this.markDirty();
@@ -199,13 +204,16 @@ class App {
     this.markDirty();
   }
 
-  private configureSelected(patch: BuildingConfig): void {
+  private configureSelected(patch: BuildingConfig): boolean {
     const sel = this.selected();
-    if (sel && !this.history.configure(sel.x, sel.y, patch)) {
+    if (!sel) return false;
+    const ok = this.history.configure(sel.x, sel.y, patch);
+    if (!ok) {
       this.hud.toast('설정을 바꿀 수 없습니다(범위를 확인하세요).');
       this.sound.play('error');
     }
     this.markDirty();
+    return ok;
   }
 
   private explore(res: ResourceType): void {

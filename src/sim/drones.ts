@@ -102,12 +102,22 @@ export class DroneSystem {
         continue;
       }
       let target: BuildingEntity | undefined = port;
-      if (d.phase === 1 || d.phase === 2) {
-        target = w.buildings.get(d.phase === 1 ? d.src : d.dst);
-        const want = d.phase === 1 ? 'provider_chest' : 'requester_chest';
-        if (!target || target.kind !== want) {
+      if (d.phase === 1) {
+        const src = w.buildings.get(d.src);
+        const dst = w.buildings.get(d.dst);
+        if (!src || src.kind !== 'provider_chest' || !dst || dst.kind !== 'requester_chest') {
           cancel(d);
           target = port;
+        } else {
+          target = src;
+        }
+      } else if (d.phase === 2) {
+        const dst = w.buildings.get(d.dst);
+        if (!dst || dst.kind !== 'requester_chest') {
+          cancel(d);
+          target = port;
+        } else {
+          target = dst;
         }
       }
       const tx = target.x + 0.5;
@@ -140,10 +150,14 @@ export class DroneSystem {
     }
     if (providers.length === 0 || requesters.length === 0) return;
     const reserved = new Map<number, Partial<Record<ItemId, number>>>();
-    const incoming = new Map<number, number>();
+    const incomingTotal = new Map<number, number>();
+    const incomingByItem = new Map<number, Partial<Record<ItemId, number>>>();
     for (const d of w.drones) {
       if ((d.phase === 1 || d.phase === 2) && d.item !== null) {
-        incoming.set(d.dst, (incoming.get(d.dst) ?? 0) + d.count);
+        incomingTotal.set(d.dst, (incomingTotal.get(d.dst) ?? 0) + d.count);
+        const byItem = incomingByItem.get(d.dst) ?? {};
+        byItem[d.item] = (byItem[d.item] ?? 0) + d.count;
+        incomingByItem.set(d.dst, byItem);
         if (d.phase === 1) {
           const r = reserved.get(d.src) ?? {};
           r[d.item] = (r[d.item] ?? 0) + d.count;
@@ -163,9 +177,10 @@ export class DroneSystem {
 
     for (const r of requesters) {
       const item = r.filter!;
-      const inc = incoming.get(r.id) ?? 0;
-      const room = CHEST_CAPACITY - stackTotal(r.output) - inc;
-      let need = Math.min(r.amount - (r.output[item] ?? 0) - inc, room);
+      const incTotal = incomingTotal.get(r.id) ?? 0;
+      const incItem = incomingByItem.get(r.id)?.[item] ?? 0;
+      const room = CHEST_CAPACITY - stackTotal(r.output) - incTotal;
+      let need = Math.min(r.amount - (r.output[item] ?? 0) - incItem, room);
       if (need <= 0) continue;
       // 이 요청 상자를 반경에 포함하는 포트의 유휴 드론
       const elig = idle.filter(({ d, port }) => !used.has(d.id) && cheb(port.x, port.y, r.x, r.y) <= DRONE_PORT_RANGE);

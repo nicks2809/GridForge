@@ -46,16 +46,21 @@ export class SoundFx {
   constructor() {
     try {
       const raw = localStorage.getItem(SETTINGS_KEY);
-      if (raw) this.mutedFlag = (JSON.parse(raw) as { muted?: unknown }).muted === true;
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (typeof parsed === 'object' && parsed !== null) {
+          this.mutedFlag = (parsed as { muted?: unknown }).muted === true;
+        }
+      }
     } catch {
       this.mutedFlag = false;
     }
     const unlock = (): void => this.unlock();
-    window.addEventListener('pointerdown', unlock);
-    window.addEventListener('keydown', unlock);
+    window.addEventListener('pointerdown', unlock, true);
+    window.addEventListener('keydown', unlock, true);
     this.cleanups.push(() => {
-      window.removeEventListener('pointerdown', unlock);
-      window.removeEventListener('keydown', unlock);
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
     });
   }
 

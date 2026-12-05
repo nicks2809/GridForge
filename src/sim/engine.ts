@@ -212,7 +212,11 @@ export class SimulationEngine {
       }
     }
     if (isMinerKind(kind) && this.resourceAt(x, y) === null) {
-      return { ok: false, reason: '채굴기는 자원 타일 위에만 설치할 수 있습니다.' };
+      const dep = this.depositAt(x, y);
+      return {
+        ok: false,
+        reason: dep && dep.remaining <= 0 ? '고갈된 자원 타일에는 채굴기를 설치할 수 없습니다.' : '채굴기는 자원 타일 위에만 설치할 수 있습니다.',
+      };
     }
     if (!replacesBelt && !opts?.ignoreCost) {
       const shortage = shortageOf(this.world, buildCostOf(kind));

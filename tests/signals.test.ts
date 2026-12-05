@@ -211,4 +211,28 @@ describe('signals (신호 시스템)', () => {
     expect(e.getBuildingAt(2, 2)!.gateOp).toBe('gt');
     expect(e.getBuildingAt(5, 2)!.filter).toBe('gear');
   });
+
+  it('신호선이 없어도 NOT·비교 게이트 출력은 진리표대로 계산되고, 재구성 시 이전 네트워크 값이 잔존하지 않는다', () => {
+    const e = newEngine(9);
+    expect(e.place('logic_gate', 10, 10, 0).ok).toBe(true);
+    expect(e.configure(10, 10, { gateOp: 'not' })).toBe(true);
+    expect(e.place('logic_gate', 12, 10, 0).ok).toBe(true);
+    expect(e.configure(12, 10, { gateOp: 'lt', amount: 1 })).toBe(true);
+    expect(e.place('logic_gate', 14, 10, 0).ok).toBe(true);
+    expect(e.configure(14, 10, { gateOp: 'eq', amount: 0 })).toBe(true);
+    e.step();
+    expect(e.getBuildingAt(10, 10)!.signal).toBe(1);
+    expect(e.getBuildingAt(12, 10)!.signal).toBe(1);
+    expect(e.getBuildingAt(14, 10)!.signal).toBe(1);
+
+    // 센서로 값 1을 낸 네트워크를 지우고 다른 위치에 같은 개수의 네트워크를 만들 때 직전 값이 남지 않아야 한다(일시정지 조회)
+    expect(e.place('belt_sensor', 5, 5, 1).ok).toBe(true);
+    e.insertItem(5, 5, 'coal');
+    wire(e, [[5, 5]]);
+    e.step();
+    expect(e.signalAt(5, 5)).toBe(1);
+    expect(e.removeWire(5, 5)).toBe(true);
+    wire(e, [[20, 20]]);
+    expect(e.signalAt(20, 20)).toBe(0);
+  });
 });

@@ -248,7 +248,7 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
   if (!isNonNegInt(v.idleTicks)) return `${p}.idleTicks가 유효하지 않습니다.`;
   if (v.filter !== null && !isItemId(v.filter)) return `${p}.filter가 유효하지 않습니다.`;
   if (v.filter !== null && v.kind !== 'belt_sensor' && v.kind !== 'requester_chest') return `${p}.filter를 가질 수 없는 건물입니다.`;
-  const amountMax = v.kind === 'requester_chest' ? CHEST_CAPACITY : GATE_CONST_MAX;
+  const amountMax = v.kind === 'requester_chest' ? CHEST_CAPACITY : v.kind === 'logic_gate' ? GATE_CONST_MAX : 0;
   if (!isNonNegInt(v.amount) || v.amount > amountMax) return `${p}.amount가 유효하지 않습니다.`;
   if (!isGateOp(v.gateOp)) return `${p}.gateOp가 유효하지 않습니다.`;
   if (v.control !== 0 && v.control !== 1 && v.control !== 2) return `${p}.control이 유효하지 않습니다.`;
@@ -513,7 +513,8 @@ function parseDrone(v: unknown, world: WorldState): DroneState | string {
   if (!isCoordIn(v.energy, DRONE_ENERGY_MAX)) return 'energy가 유효하지 않습니다.';
   const phase = v.phase as DronePhase;
   const busy = phase === 1 || phase === 2;
-  if (busy !== (v.item !== null) || busy !== (v.count > 0) || busy !== (v.src > 0 && v.dst > 0)) return '단계와 화물 상태가 일치하지 않습니다.';
+  const validRefs = busy ? v.src > 0 && v.dst > 0 : v.src === 0 && v.dst === 0;
+  if (busy !== (v.item !== null) || busy !== (v.count > 0) || !validRefs) return '단계와 화물 상태가 일치하지 않습니다.';
   return {
     id: v.id,
     port: v.port,

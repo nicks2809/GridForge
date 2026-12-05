@@ -140,4 +140,30 @@ describe('drones (물류 드론)', () => {
     expect(JSON.stringify(r.engine.serialize())).toBe(JSON.stringify(a.serialize()));
     expect(a.getBuildingAt(14, 22)!.output.iron_plate).toBe(30);
   });
+
+  it('적재 이동(phase 1) 중 요청 상자가 철거되면 공급 상자 재고를 건드리지 않고 귀환한다', () => {
+    const e = setup(11, 20, 10);
+    let guard = 0;
+    while (!e.world.drones.some((d) => d.phase === 1) && guard++ < 50) e.step();
+    expect(e.world.drones.some((d) => d.phase === 1)).toBe(true);
+    expect(e.remove(14, 22)).toBe(true);
+    e.stepMany(200);
+    expect(e.getBuildingAt(26, 20)!.output.iron_plate).toBe(20);
+    expect(e.world.drones.every((d) => d.phase === 0)).toBe(true);
+  });
+
+  it('요청 상자 필터 변경 시 이동 중인 이전 아이템 수량이 새 아이템 요청량을 차감하지 않는다', () => {
+    const e = setup(12, 4, 4);
+    for (let i = 0; i < 4; i++) expect(e.insertItem(26, 20, 'gear')).toBe(true);
+    let guard = 0;
+    while (!e.world.drones.some((d) => d.phase === 2 && d.item === 'iron_plate') && guard++ < 300) e.step();
+    expect(e.world.drones.some((d) => d.phase === 2 && d.item === 'iron_plate' && d.count === 4)).toBe(true);
+    expect(e.configure(14, 22, { filter: 'gear', amount: 4 })).toBe(true);
+    e.stepMany(10); // 다음 배정 주기: 유휴 2번 드론이 즉시 gear 4개에 배정되어야 한다
+    expect(e.world.drones.some((d) => (d.phase === 1 || d.phase === 2) && d.item === 'gear' && d.count === 4)).toBe(true);
+    e.stepMany(400);
+    const req = e.getBuildingAt(14, 22)!;
+    expect(req.output.iron_plate).toBe(4);
+    expect(req.output.gear).toBe(4);
+  });
 });

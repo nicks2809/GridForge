@@ -116,7 +116,7 @@ export interface HudCallbacks {
   onSave(): void;
   onReset(): void;
   onRecipe(recipe: RecipeId | null): void;
-  onConfigure(patch: BuildingConfig): void;
+  onConfigure(patch: BuildingConfig): boolean;
   onExplore(resource: ResourceType): void;
   onToggleMute(): void;
   onRotateSelected(): void;
@@ -217,6 +217,7 @@ export class Hud {
     this.topbarRo = new ResizeObserver(() => {
       const r = topbar.getBoundingClientRect();
       document.documentElement.style.setProperty('--hud-top', `${Math.round(r.bottom + 8)}px`);
+      this.syncInspectorBottom();
     });
     this.topbarRo.observe(topbar);
     this.on(this.pauseBtn, 'click', () => cb.onTogglePause());
@@ -430,6 +431,7 @@ export class Hud {
         let title = TOOL_TITLES.wire;
         if (!engine.sandbox) title += `\n비용: ${formatCost(WIRE_COST)} / 칸`;
         if (locked) title += `\n🔒 연구 필요: ${RESEARCH.circuit_network.name}`;
+        else if (poor) title += `\n${engine.shortageOf(WIRE_COST) ?? ''}`;
         if (b.title !== title) b.title = title;
         continue;
       }
@@ -691,8 +693,11 @@ export class Hud {
       input.step = '1';
       input.value = String(cfg.amount);
       input.addEventListener('change', () => {
-        const n = Math.floor(Number(input.value));
-        if (Number.isFinite(n)) this.cb.onConfigure({ amount: n });
+        const raw = input.value.trim();
+        const n = raw === '' ? Number.NaN : Math.floor(Number(raw));
+        if (!this.cb.onConfigure({ amount: Number.isFinite(n) ? n : -1 })) {
+          input.value = String(b.amount);
+        }
       });
       field(b.kind === 'requester_chest' ? '요청 수량' : '비교 상수 K', input);
     }
