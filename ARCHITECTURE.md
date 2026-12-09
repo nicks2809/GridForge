@@ -22,6 +22,7 @@ flowchart LR
     signals["signals.ts (SignalSystem)"]
     drones["drones.ts (DroneSystem)"]
     deposits["deposits.ts (매장량·탐사)"]
+    goals["goals.ts (목표·업적)"]
     economy["economy.ts (허브 재고·건설 비용)"]
     research["research.ts (연구 트리·해금)"]
     history["history.ts (CommandHistory)"]
@@ -45,6 +46,7 @@ flowchart LR
   engine --> signals
   engine --> drones
   engine --> deposits
+  engine --> goals
   engine --> economy
   engine --> research
   engine --> save
@@ -60,11 +62,11 @@ flowchart LR
 | 항목 | 값 / 규칙 |
 | :--- | :--- |
 | 틱 속도 | 고정 20 TPS (`TICK_MS = 50`) |
-| 맵 | 기본 64×64(`MAP_WIDTH/HEIGHT`), 새 맵 옵션 128×128(`CreateOptions.width/height`, 세이브 검증 상한 256). 좌표 원점 좌상단, `x` 우측 증가, `y` 하단 증가. 추가 자원 패치 수는 면적 비례(64×64 = 10개, 기존 지형 불변) |
+| 맵 | 기본 64×64(`MAP_WIDTH/HEIGHT`), 새 맵 옵션 128×128(`CreateOptions.width/height`, 세이브 검증 상한 256). 좌표 원점 좌상단, `x` 우측 증가, `y` 하단 증가. 추가 자원 패치 수는 면적 비례(64×64 = 10개, 기존 지형 불변) × 프리셋 배율(아래 맵 프리셋 규칙) |
 | 방향 | `0=북, 1=동, 2=남, 3=서`, `DX/DY` 테이블 사용 |
 | 점유 | `occupancy[y*width+x] = buildingId` (0 = 빈 타일). 모든 배치/철거는 `SimulationEngine.place/remove` 단일 관문 |
 | 순회 순서 | `world.buildingList`(id 오름차순)만 사용 → 결정론 보장 |
-| 난수 | `mulberry32(seed)`만 사용. 지형은 시드 + 탐사 기록으로 재생성(세이브에 자원 배열 미포함) |
+| 난수 | `mulberry32(seed)`만 사용. 지형은 시드 + 프리셋 + 탐사 기록으로 재생성(세이브에 자원 배열 미포함) |
 | 허브 | 2×2, 맵 중앙(`hubOrigin` = (w/2−1, h/2−1), 64×64에서 (31,31)), 철거·회전 불가, 모든 아이템 수락 |
 | 파생 상태 | `world.depositCap`(타일 용량), `world.signalOff`(이번 틱 신호 정지 타일), 전력망·신호망 구조는 세이브하지 않고 재계산 |
 
@@ -78,7 +80,8 @@ flowchart LR
 7. 채굴기/생산 설비/저장 상자/요청 상자 정면 배출(`pushToFront`, 합류 라운드로빈 포함, 신호 정지 제외)
 8. `DroneSystem.step` — (10틱마다) 배정 → 이동·적재·하역 → 포트 충전
 9. `advanceResearch` — 활성 연구에 허브 재고 투입, 비용 충족 시 완료(`lastCompletedResearch`, 파생 값)
-10. `tick += 1`
+10. `evaluateGoals` — (진행 모드·`tick % 20 === 0`일 때만) 미달성 목표 검사 → 달성 기록(`lastCompletedGoals`, 파생 값). 전력 조건은 5단계 정산 값 사용
+11. `tick += 1`
 
 허브 납품(`hubAccept`)은 3·4·7단계 중 발생하며 누적 납품·분당 버킷·10분 이력·**허브 재고**를 동시에 1 증가시킨다.
 
@@ -89,7 +92,7 @@ flowchart LR
 | 허브 재고 | `world.inventory`(정수, 아이템별). 시작 재고 `START_INVENTORY` = 철판 150 · 톱니 12 |
 | 건설 비용 | `BUILD_COSTS`(registry). `place` 성공 시 차감, `remove` 시 100% 환불, 벨트 위 벨트(방향 교체)는 무료. 내부 아이템은 환불하지 않음 |
 | 배치 검사 순서 | `canPlace`: 배치 가능 종류 → **해금** → 맵 범위/겹침 → 채굴기 자원 → **비용**(`ignoreCost` 옵션으로 생략 가능, 청사진 총비용 검사용) |
-| 해금 | 초기: 벨트·상자·채굴기·용광로·조립기 / 제련 2종·톱니. 연구: 물류(분배기·지하 벨트), 전자공학(구리선·회로 레시피), 전력(선행 전자공학; 발전기·전신주), 전기 자동화(선행 전력; 전기 채굴기·전기 조립기), 회로망(선행 전자공학; 신호선·벨트 센서·조건 게이트), 로보틱스(선행 전기 자동화·회로망; 드론 포트·공급/요청 상자) |
+| 해금 | 초기: 벨트·상자·채굴기·용광로·조립기 / 제련 2종·톱니. 연구: 물류(분배기·지하 벨트), 전자공학(구리선·회로 레시피), 전력(선행 전자공학; 발전기·전신주), 전기 자동화(선행 전력; 전기 채굴기·전기 조립기), 회로망(선행 전자공학; 신호선·벨트 센서·조건 게이트·**재고 센서**), 로보틱스(선행 전기 자동화·회로망; 드론 포트·공급/요청 상자) |
 | 연구 진행 | 활성 연구 1개. 매 틱 `ITEM_IDS` 순서로 `min(남은 필요량, 재고)`를 재고 → `progress[id]`로 이전. 연구별 진행분은 전환·중지해도 보존 |
 | 레시피 | `setRecipe`는 진행 모드에서 미해금 레시피 거부. 이미 배치된 건물은 샌드박스 해제 후에도 유지 |
 
@@ -99,10 +102,10 @@ flowchart LR
 
 ### 실행 취소 / 청사진 (`history.ts`, `blueprint.ts`)
 - UI의 모든 월드 변경(배치·철거·회전·레시피·붙여넣기·**신호선 칠하기/지우기·건물 설정**)은 `CommandHistory` 경유 → 엔진 공개 API. 철거 취소는 레시피와 설정(필터·수량·연산·제어)을 복원한다. 이력은 세이브 미포함, 새 맵/로드 시 초기화, 상한 200. 연구·샌드박스·탐사는 이력 대상이 아니다.
-- 레코드는 대상 건물 id를 기억하고 id 일치 시에만 역연산. 철거 취소/배치 재실행으로 재생성된 건물의 새 id는 이력 전체에 재매핑. 드래그·붙여넣기는 1개 항목(배치 묶음), 하위 레코드별 `done` 플래그로 부분 실패 후에도 redo 일관성 유지.
-- 청사진 = `{width, height, entries[{kind,dx,dy,dir,recipe}]}`(허브 제외, 경계 상자로 트림, dy→dx 정렬). 회전 `(dx,dy) → (h-1-dy, dx)`, 회전 가능 건물만 방향 +1. **신호선·건물 설정(필터·연산·수량·제어)은 복사하지 않는다**(형식 v1 유지).
-- 공유 문자열: `{"format":"gridforge-blueprint","version":1,"width","height","entries":[[kind,dx,dy,dir,recipe]]}`. `parseBlueprint`는 형식·버전·크기(≤64)·엔트리 수(≤4096)·좌표·종류·레시피 계열·중복 칸을 검증.
-- 붙여넣기는 all-or-nothing: `planPaste`가 전 엔트리 배치 가능(해금·지형·겹침, 벨트 위 벨트 허용)·레시피 해금·총비용을 사전 검증한 뒤에만 배치.
+- 레코드는 대상 건물 id를 기억하고 id 일치 시에만 역연산. 철거 취소/배치 재실행으로 재생성된 건물의 새 id는 이력 전체 **및 처리 중인 항목(`inFlight`)**에 재매핑(같은 항목 안 후속 레시피·설정 레코드가 redo에서 실패하던 4주차 잠재 결함을 5주차에 수정, 회귀 테스트 포함). 드래그·붙여넣기는 1개 항목(배치 묶음), 하위 레코드별 `done` 플래그로 부분 실패 후에도 redo 일관성 유지.
+- **청사진 v2** = `{width, height, entries[{kind,dx,dy,dir,recipe,config}], wires[{dx,dy}]}`(허브 제외, 건물·신호선 합집합 경계 상자로 트림, dy→dx 정렬, 신호선만 있는 청사진 허용). `config`는 `buildingConfigOf`(종류별 적용 항목: 필터·수량·연산·제어)의 스냅샷. 회전 `(dx,dy) → (h-1-dy, dx)`를 건물·신호선에 동일 적용, 회전 가능 건물만 방향 +1. 게이트 좌/우 입력·재고 센서 정면은 `dir` 기준 상대 의미이므로 설정은 회전 불변.
+- 공유 문자열(v2): `{"format":"gridforge-blueprint","version":2,"width","height","entries":[[kind,dx,dy,dir,recipe,cfg|null]],"wires":[[dx,dy]]}`. `parseBlueprint`는 **v1(5-튜플, wires 없음, 설정 기본값)과 v2를 모두 수락**하고 형식·버전·크기(≤64)·엔트리 수(≤4096)·신호선 수(≤4096)·좌표·종류·레시피 계열·설정(키 화이트리스트 + `isValidConfig`, 엔진 `configure`와 동일 규칙)·중복 칸(건물/신호선 각각)을 검증. 직렬화는 항상 v2.
+- 붙여넣기는 all-or-nothing: `planPaste`가 전 엔트리 배치 가능(해금·지형·겹침, 벨트 위 벨트 허용)·레시피 해금·신호선(맵 범위·회로망 해금, **기존 신호선 칸은 건너뛰고 무료**)·총비용(신호선 구리선 1/칸 포함)을 사전 검증한 뒤에만 배치 → 레시피 → 설정(변경분만 기록) → 신호선 순으로 1개 이력 항목에 기록. 결과 `{placed, wires}`.
 
 ### 운송 규칙
 - 벨트 1칸 = 아이템 최대 1개. 8틱/타일(분당 150개). **벨트 센서는 모든 운송 규칙에서 벨트와 동일**(`isBeltLike`).
@@ -149,7 +152,8 @@ flowchart LR
 | :--- | :--- |
 | 신호선 | `world.wires`(타일별 0/1) **점유 맵과 독립된 오버레이** → 벨트·설비 아래 배선 가능. 비용 구리선 1/칸(철거 환불), 해금 = 회로망 |
 | 네트워크 | 4방향 인접 신호선 칸의 연결 요소(유니언-파인드, 루트 = 최소 타일 인덱스, 번호 = 루트 등장 순). **조건 게이트 칸은 절연**. 신호선·건물 변경·설정 변경 시 dirty → 다음 평가에서 재구성 |
-| 네트워크 값 | 소스 출력 합(정수). 벨트 센서 = 필터(null = 전체)와 일치하는 아이템 보유 시 자기 칸에 1, 조건 게이트 = 저장된 `signal`을 정면 칸에 |
+| 네트워크 값 | 소스 출력 합(정수). 벨트 센서 = 필터(null = 전체)와 일치하는 아이템 보유 시 자기 칸에 1, **재고 센서 = 정면 칸 상자(저장·공급·요청)의 보유량(필터 null = 총량, 지정 시 해당 아이템 수)을 자기 칸에**, 조건 게이트 = 저장된 `signal`을 정면 칸에 |
+| 재고 센서 | 1×1, 회전 가능, 아이템 입출력 없음(운송 노드 아님·입력 거부), 제어 대상 아님. 정면 판독은 매 평가 점유 맵 조회(구조 캐시 없음 → 철거·재배치 즉시 반영), 정면이 상자가 아니거나 맵 밖이면 0. 상자 자체가 출력하지 않는 이유: 상자 `control`이 같은 칸을 읽어 자기 귀환이 생기고, v4 세이브의 상자 아래 신호선 동작이 바뀌기 때문. 비용 철판 2·회로 1, 해금 = 회로망 |
 | 조건 게이트 | A = 좌측 칸 값, B = 우측 칸 값, K = `amount`(0..9999). `and`·`or`·`not`(A = 0)·`gt`/`lt`/`eq`(A vs K) → 0/1. 이번 틱 값으로 계산해 `signal`에 저장 → **다음 틱 네트워크에 반영(1틱 지연)**. 순환 회로도 결정론적 |
 | 제어 | `control`: 0 무관 · 1 값 > 0일 때 가동 · 2 값 = 0일 때 가동(자기 칸 네트워크, 없으면 0). 대상(`isControllable`): 운송 노드(이동 정지, 입력은 허용)·채굴기·생산 설비(생산·배출 정지, 전력 수요 0)·저장/요청 상자(배출 정지) |
 
@@ -161,6 +165,7 @@ flowchart LR
 | 예약 | 저장하지 않음. 단계 1(적재 이동) 드론의 `src`/`item`/`count`가 예약, 단계 1·2의 `dst`/`item`/`count`가 아이템별·전체 이동 중 수량 → 매 배정에서 파생 |
 | 이동 | 직선 0.25타일/틱(`Math.sqrt`), 비행 1틱 = 에너지 1(최대 600), 에너지 0이면 0.05타일/틱. 도착: 공급 상자에서 min(예약, 보유) 적재(0이면 취소) → 요청 상자에 하역(용량 초과분 소멸, 예약으로 발생하지 않음) → 귀환 → 대기 |
 | 충전 | 대기 드론 에너지 += 4 × 포트 전력 만족도(미연결 포트 = 0) |
+| 하역 카운터 | 요청 상자 하역 1회마다 `world.droneDeliveries += 1`(모드 무관, 목표 조건용, 세이브 v5) |
 | 철거 | 단계 1(적재 이동)에서는 `src`·`dst` 중 하나라도 없거나 종류가 다르면 적재 전에 즉시 취소·귀환(공급 상자 재고 보존). 단계 2(하역 이동)에서 `dst`가 사라지면 취소·귀환하며 운반 중 화물은 소멸. 건물 id는 재사용되지 않으므로 오참조 없음 |
 
 ### 매장량 / 탐사 규칙 (`deposits.ts`)
@@ -171,10 +176,28 @@ flowchart LR
 | 탐사 | `engine.explore(resource)`. 비용 철판 20 + 10 × 탐사 횟수, **해당 자원 잔여 총량 0이면 무료**. 순번 n의 전용 난수로 후보 12곳(가장자리 3칸 제외, 허브 중심 거리 ≥ 10) 중 점수(점유 칸 × 4 − 새 자원 칸) 최소 선택, 다른 전용 난수로 경계 노이즈. 자원 코드 0인 칸(허브 주변 제외)만 덮어쓴다. 실행 취소 대상 아님 |
 | 재현 | `explorations[]`(자원·중심·반경)를 기본 지형 위에 순서대로 다시 찍는다(점유와 무관 → 로드 시 동일) |
 
-## 3. 세이브 스키마 (`schemaVersion: 4`)
+### 맵 프리셋 (`registry.MAP_PRESETS`)
+| 프리셋 | 매장 용량 배율 `depositMul` | 추가 패치 배율 `patchMul` |
+| :--- | :--- | :--- |
+| `standard` 표준 | 1 | 1 |
+| `rich` 풍부 | 2 | 1.6 |
+| `sparse` 희소 | 0.5 | 0.5 |
+- 용량 = `floor((1500 + hash32 mod 1501) × depositMul)`(최대 6000 < Uint16), 추가 패치 수 = `max(1, round(10 × 면적/4096 × patchMul))`. 보장 패치 3개(철·구리·석탄, 허브 거리 9~12)는 전 프리셋 공통(단, 난수열을 추가 패치와 공유하므로 각도는 프리셋별로 다를 수 있음).
+- **`standard`는 4주차 지형·용량과 비트 단위 동일**(v4 코드로 계산한 FNV 골든 해시를 `tests/worldGen.test.ts`가 고정). `world.preset`은 세이브(v5)에 포함되어 로드 시 같은 프리셋으로 지형·용량을 재생성한다. UI: 새 맵 프리셋 셀렉트, 초기화는 현재 프리셋 유지, 모드 배지에 프리셋 이름 표시.
+
+### 목표·업적 규칙 (`goals.ts`, `registry.GOALS`)
+| 항목 | 값 / 규칙 |
+| :--- | :--- |
+| 정의 | 데이터 주도 `GOALS`(14개, 5단계: 기초 생산 / 전자공학과 전력 / 자동화 / 물류 네트워크 / 대규모 공장). 조건 종류: `deliver`(누적 납품 ≥ N)·`research`(완료)·`researchCount`(완료 수 ≥ N)·`build`(종류별 현존 건물 수 ≥ N)·`power`(공급 ≥ N **그리고 수요 > 0**)·`drone`(하역 누적 ≥ N)·`explore`(탐사 ≥ N) |
+| 평가 | 틱 10단계, `GOAL_CHECK_INTERVAL = 20`틱마다 미달성 목표만. `build`만 건물 목록 스캔. 새 달성이 없으면 공유 빈 배열 반환(할당 없음) |
+| 달성 | `world.goals.completed`에 `[id, tick]` 추가(달성 순서, 영구 — 이후 조건이 내려가도 유지) |
+| 모드 | **진행 모드에서만 진행**(샌드박스 = 일시정지). 조건이 누적 상태 기반이므로 샌드박스 해제·v4 마이그레이션 후 다음 평가에서 소급 달성 |
+| UI | 우측 패널 상단 「목표」: 현재 단계(미달성이 남은 최저 단계) 목표의 진행률 막대·달성 수(n/14), 달성 시 토스트·효과음 |
+
+## 3. 세이브 스키마 (`schemaVersion: 5`)
 ```ts
-interface SaveSnapshotV4 {
-  schemaVersion: 4; seed; width; height; tick; nextId; hubId;
+interface SaveSnapshotV5 {
+  schemaVersion: 5; seed; width; height; tick; nextId; hubId;
   buildings: BuildingEntity[]; // id 오름차순, inputCursor(0..3)·idleTicks(정수)·filter·amount·gateOp·control(0..2)·signal(0/1) 포함
   stats: { delivered; buckets /* 아이템별 60칸(1초) */; bucketIndex; history /* 아이템별 60칸(10초) */; historyIndex };
   inventory: Record<ItemId, number>; // 허브 재고(전 아이템, 비음수 정수)
@@ -185,15 +208,19 @@ interface SaveSnapshotV4 {
   nextDroneId: number;
   mined: Array<[number, number]>;  // [타일 인덱스, 누적 채굴량] 희소(인덱스 오름차순, 0 제외)
   explorations: { resource; x; y; radius }[]; // 적용 순서
+  preset: 'standard' | 'rich' | 'sparse';     // v5: 맵 프리셋(지형·용량 재생성)
+  goals: { completed: Array<[GoalId, number]> }; // v5: [목표 id, 달성 tick] 달성 순
+  droneDeliveries: number;                    // v5: 드론 하역 누적(목표 카운터)
 }
 ```
-- `localStorage` 키: `gridforge.save.v4`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v4 키가 없으면 `gridforge.save.v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 효과음 설정은 별도 키 `gridforge.settings`.
-- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` 체인 후 v4 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(센서/요청 상자만)·amount(요청 상자 ≤ 48, 조건 게이트 ≤ 9999, 그 외 = 0)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·비가동 시 `src = dst = 0`·id 오름차순 < nextDroneId; 가동 시 `src`/`dst`는 철거되었을 수 있어 id 범위만).
+- `localStorage` 키: `gridforge.save.v5`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v5 키가 없으면 `gridforge.save.v4` → `v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 효과음 설정은 별도 키 `gridforge.settings`.
+- `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` → `migrateV4toV5` 체인 후 v5 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(`hasFilter` = 벨트 센서·재고 센서·요청 상자만)·amount(요청 상자 ≤ 48, 조건 게이트 ≤ 9999, 그 외 = 0)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·비가동 시 `src = dst = 0`·id 오름차순 < nextDroneId; 가동 시 `src`/`dst`는 철거되었을 수 있어 id 범위만), **v5 추가**: preset(레지스트리 ID)·goals(`[id, tick]` 쌍, 알려진 id, 중복 없음, tick 비감소·현재 tick 이하)·droneDeliveries(비음수 정수).
 - `progress`/`cooldown`은 유한 비음수 실수(전력 만족도에 따른 소수 진행), `fuelTicks`·`idleTicks`는 정수.
 - `migrateV1toV2`(순수 함수): `schemaVersion=2`, 모든 건물 `inputCursor=0`, 통계에 신규 아이템 0 보충. v1 픽스처(`tests/fixtures/save-v1.json`, v1 코드로 생성)로 회귀 테스트.
 - `migrateV2toV3`(순수 함수): `schemaVersion=3`, 모든 건물 `idleTicks=0`, `history` 0 채움·`historyIndex=0`, **`sandbox=true`**(무료 건설 시절 데이터 보존), **`inventory` = 누적 납품량 복사**, 연구 진행 없음. v2 픽스처(`tests/fixtures/save-v2.json`, 커밋 `f4bc2bb` 코드로 생성)로 회귀 테스트.
 - `migrateV3toV4`(순수 함수): `schemaVersion=4`, 모든 건물 `filter=null, amount=0, gateOp='and', control=0, signal=0`, `wires=[]`·`drones=[]`·`nextDroneId=1`·`mined=[]`(v3 시절 무한 매장량 → 전 타일 미채굴으로 시작)·`explorations=[]`. v3 픽스처(`tests/fixtures/save-v3.json`, 커밋 `4c1f568` 코드로 생성: 시드 3030, tick 600, 진행 모드, 연구 2종 완료·전력 진행 중, 건물 33)로 회귀 테스트.
-- 스키마 변경 시: `schemaVersion` 증가 + `migrateV4toV5` 형태의 순수 함수 + 이전 버전 코드로 만든 픽스처 테스트 추가.
+- `migrateV4toV5`(순수 함수): `schemaVersion=5`, `preset='standard'`(v4 지형·용량과 비트 단위 동일), `goals.completed=[]`(조건 기반 → 진행 모드에서 다음 평가 시 소급 달성), `droneDeliveries=0`. 건물 필드 변경 없음(재고 센서는 v5에서 추가된 종류이므로 v4 데이터에 없음). v4 픽스처(`tests/fixtures/save-v4.json`, 커밋 `2b3c9f6` 코드로 생성: 시드 4040, tick 400, 진행 모드, 신호선 10칸·벨트 센서·조건 게이트·제어 벨트·드론 2기·채굴량·탐사 1회·물류 연구 진행 중, 건물 14)로 회귀 테스트.
+- 스키마 변경 시: `schemaVersion` 증가 + `migrateV5toV6` 형태의 순수 함수 + 이전 버전 코드로 만든 픽스처 테스트 추가.
 
 ## 4. 렌더링 / 루프 불변식
 - `requestAnimationFrame` 루프에서 프레임 `dt`는 최대 250ms로 클램핑, 틱 어큐뮬레이터로 고정 스텝 실행(배속 시 상한 = 5틱 × 배속).
@@ -207,7 +234,9 @@ interface SaveSnapshotV4 {
 - 신호선은 건물 위 오버레이(값 > 0 네트워크는 밝은 녹색, 같은 네트워크 인접 칸만 연결선), 신호선 도구 선택 시 굵게. 제어 건물은 우하단 사각(초록 가동/빨강 정지). 드론은 `px,py → x,y`를 `alpha`로 보간.
 - 미니맵(`render/minimap.ts`)은 HUD 주기(200ms)에만 갱신: 타일 1개 = 1px `ImageData`(맵 크기 변경 시에만 재생성) → 오프스크린 캔버스 → 168px로 확대, 뷰포트 사각형, 클릭/드래그 = 카메라 이동.
 - 효과음(`audio/sound.ts`): 첫 `pointerdown`/`keydown` 캡처 단계에서 `AudioContext` 생성·`resume()`(첫 클릭 효과음 누락 방지), 실행 상태가 아니면 재생하지 않음. 램프는 `setValueAtTime` 앵커 후 `exponentialRampToValueAtTime`(최소 0.0001), 재생 끝난 노드는 `onended`에서 `disconnect`. 같은 소리 최소 간격 45ms. 시뮬레이션과 무관(결정론 영향 없음).
-- 상단 바 높이(줄바꿈)는 `--hud-top`, 인스펙터 하단은 `--insp-bottom` CSS 변수로 전달해 패널 겹침을 막는다.
+- 상단 바 높이(줄바꿈)는 `--hud-top`, 인스펙터 하단은 `--insp-bottom`, **하단 툴바 점유 높이(줄바꿈 시 증가, 최소 96px)는 `--hud-bottom`** CSS 변수로 전달해 패널·미니맵·토스트 겹침을 막는다(ResizeObserver). 진행 모드의 잠금 아이콘 포함 툴바는 1600px 미만에서 2줄로 줄바꿈될 수 있으며, 미니맵은 툴바 위(`bottom: var(--hud-bottom)`)에 놓인다.
+- 토스트는 최대 3줄 스택(줄별 만료, 같은 문구는 갱신) — 세이브 변환 직후 목표 달성 등 연속 알림이 서로 덮어쓰지 않는다.
+- 청사진 붙여넣기 고스트는 v2 신호선을 칸 중앙 녹색 사각으로 표시한다. 재고 센서는 정면 프로브·막대 도형 + 판독값 > 0 램프.
 
 ### 성능 기준선 / WebWorker 분리 판단
 - 완료 기준 벤치마크(`tests/benchmark.test.ts`, `buildTenThousand`): 128×128 헤드리스 월드 건물 12,434(전기 채굴·제련·신호·드론 218기 혼합), 200틱 평균 < 25ms/틱(20TPS 예산 50ms의 50%)을 단언. 측정 평균 약 3.1~3.5ms/틱, p95 약 4.8~5.8ms(타일 인덱스 에포크 `marks`·종류별 파생 목록·`gridIndexByTile` 적용 후).
@@ -219,7 +248,9 @@ interface SaveSnapshotV4 {
 | :--- | :--- |
 | 아이템 / 레시피 | `registry.ts`의 `ITEM_IDS`, `ITEMS`, `RECIPES` (+ 세이브 검증은 자동 반영, 통계·재고 항목 추가 시 마이그레이션에 보충 로직 필요). 연구 해금이 필요하면 `RESEARCH[].unlocksRecipes`, 아니면 `INITIAL_RECIPES` |
 | 신규 건물 | `types.ts` `BuildingKind` → `registry.ts` `BUILDINGS`(전력 소비/공급·속도 포함)·`BUILD_COSTS`·`BUILDABLE_KINDS`·해금(`INITIAL_BUILDINGS` 또는 `RESEARCH[].unlocksBuildings`)·필요 시 `isControllable`/`isOutputKind`/`isChestKind` → `engine.step` 처리 → `transport.acceptItem` → `renderer.drawShape`·`SIMPLE_COLORS` → `minimap.KIND_HEX` → `controller.TOOL_ORDER/TOOL_KEYS` → `hud` 라벨·인스펙터 |
-| 신규 건물 설정 | `types.ts` `BuildingConfig` + `BuildingEntity` 필드(세이브 스키마 변경) → `engine.configOf/configure` 검증 → `history` config 레코드는 자동 적용 → `hud.updateConfig` 컨트롤 |
+| 신규 건물 설정 | `types.ts` `BuildingConfig` + `BuildingEntity` 필드(세이브 스키마 변경) → `registry.buildingConfigOf/isValidConfig`(엔진 `configure`·청사진 v2 파서 공용 규칙) → `history` config 레코드·청사진 복사는 자동 적용 → `hud.updateConfig` 컨트롤 |
+| 신규 목표 | `types.ts` `GoalId` + `registry.ts` `GOALS`(단계·조건). 기존 조건 종류로 표현되면 로직 변경 없음, 새 조건은 `GoalCondition` + `goals.conditionProgress` 분기 추가(누적 카운터가 필요하면 세이브 스키마 변경). 세이브는 미달성 id를 저장하지 않으므로 목표 추가만으로는 스키마 변경 불필요 |
+| 신규 맵 프리셋 | `types.ts` `MapPresetId` + `registry.ts` `MAP_PRESET_IDS`·`MAP_PRESETS`(배율). HUD 셀렉트는 자동 반영 |
 | 신규 연구 | `types.ts` `ResearchId` + `registry.ts` `RESEARCH_IDS`(위상 정렬 순서)·`RESEARCH`. 세이브 `progress`는 누락 ID를 빈 진행으로 허용하므로 스키마 버전 증가 불필요 |
 | 신규 시스템(전력 등) | `src/sim/<system>.ts` 모듈 + `engine.step`에 단계 추가 + `ARCHITECTURE.md` 틱 순서 갱신 |
 | 신규 UI 변경 커맨드 | `history.ts`에 레코드 종류(`Rec`)와 `undoRec`/`redoRec` 분기 추가 → 컨트롤러/HUD는 엔진 대신 `CommandHistory` 호출 |
