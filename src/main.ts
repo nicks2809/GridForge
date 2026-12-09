@@ -2,8 +2,8 @@ import './styles.css';
 import { SimulationEngine } from './sim/engine';
 import { CommandHistory } from './sim/history';
 import { parseBlueprint, serializeBlueprint } from './sim/blueprint';
-import { BUILDINGS, ITEMS, RECIPES, RESEARCH, TICK_MS } from './sim/registry';
-import type { BuildingConfig, ResearchId, ResourceType } from './sim/types';
+import { BUILDINGS, GOAL_BY_ID, ITEMS, MAP_PRESETS, RECIPES, RESEARCH, TICK_MS } from './sim/registry';
+import type { BuildingConfig, GoalId, MapPresetId, ResearchId, ResourceType } from './sim/types';
 import { Camera } from './render/camera';
 import { Renderer } from './render/renderer';
 import { Minimap } from './render/minimap';
@@ -12,9 +12,10 @@ import { InputController, createInteractionState } from './input/controller';
 import type { InteractionState } from './input/controller';
 import { Hud, SPEEDS } from './ui/hud';
 
-const SAVE_KEY = 'gridforge.save.v4';
-/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v4로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
+const SAVE_KEY = 'gridforge.save.v5';
+/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v5로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
 const LEGACY_SAVE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['gridforge.save.v4', '4주차(v4)'],
   ['gridforge.save.v3', '3주차(v3)'],
   ['gridforge.save.v2', '2주차(v2)'],
   ['gridforge.save.v1', '1주차(v1)'],
@@ -83,9 +84,9 @@ class App {
         this.state.speed = sp;
         this.markDirty();
       },
-      onNewMap: (seed, size) => this.newWorld(seed ?? randomSeed(), true, size),
+      onNewMap: (seed, size, preset) => this.newWorld(seed ?? randomSeed(), true, size, preset),
       onSave: () => this.save(true),
-      onReset: () => this.newWorld(this.engine.world.seed, true, this.engine.world.width),
+      onReset: () => this.newWorld(this.engine.world.seed, true, this.engine.world.width, this.engine.preset),
       onRecipe: (r) => {
         const sel = this.selected();
         if (sel && !this.history.setRecipe(sel.x, sel.y, r)) {
@@ -130,6 +131,7 @@ class App {
     });
     this.hud.setSeed(this.engine.world.seed);
     this.hud.setMapSize(this.engine.world.width);
+    this.hud.setPreset(this.engine.preset);
     this.hud.setMuted(this.sound.muted);
     if (loaded.message) this.hud.toast(loaded.message, 3200);
     const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement | null;
@@ -167,7 +169,7 @@ class App {
         return {
           engine: r.engine,
           message: legacyLabel
-            ? `${legacyLabel} 세이브를 v4로 변환해 불러왔습니다${r.engine.sandbox ? '(샌드박스 모드 유지)' : ''}.`
+            ? `${legacyLabel} 세이브를 v5로 변환해 불러왔습니다${r.engine.sandbox ? '(샌드박스 모드 유지)' : ''}.`
             : '저장된 게임을 불러왔습니다.',
         };
       }
@@ -186,11 +188,16 @@ class App {
   }
 
   /** 새 맵/초기화: 현재 모드(샌드박스 여부)를 유지한다. */
-  private newWorld(seed: number, confirmFirst: boolean, size = 64): void {
+  private newWorld(seed: number, confirmFirst: boolean, size = 64, preset: MapPresetId = 'standard'): void {
     const sandbox = this.engine.sandbox;
     const mode = sandbox ? '샌드박스' : '진행 모드';
-    if (confirmFirst && !window.confirm(`시드 ${seed}, ${size}×${size}로 새로 시작합니다(${mode}). 현재 진행 상황은 사라집니다. 계속할까요?`)) return;
-    this.engine = SimulationEngine.create(seed, { sandbox, width: size, height: size });
+    const presetName = MAP_PRESETS[preset].name;
+    if (
+      confirmFirst &&
+      !window.confirm(`시드 ${seed}, ${size}×${size}, 프리셋 ${presetName}으로 새로 시작합니다(${mode}). 현재 진행 상황은 사라집니다. 계속할까요?`)
+    )
+      return;
+    this.engine = SimulationEngine.create(seed, { sandbox, width: size, height: size, preset });
     this.history = new CommandHistory(this.engine);
     this.state.selectedId = null;
     this.controller.setPaste(null);
@@ -199,8 +206,9 @@ class App {
     this.centerOnHub();
     this.hud.setSeed(this.engine.world.seed);
     this.hud.setMapSize(size);
+    this.hud.setPreset(preset);
     this.save(false);
-    this.hud.toast(`새 맵 생성 (시드 ${this.engine.world.seed}, ${size}×${size}, ${mode})`);
+    this.hud.toast(`새 맵 생성 (시드 ${this.engine.world.seed}, ${size}×${size}, ${presetName}, ${mode})`);
     this.markDirty();
   }
 
@@ -255,6 +263,13 @@ class App {
     this.markDirty();
   }
 
+  private onGoalsDone(ids: readonly GoalId[]): void {
+    const names = ids.map((id) => GOAL_BY_ID[id].name).join(', ');
+    this.hud.toast(`목표 달성: ${names} (${this.engine.world.goals.completed.length}/${Object.keys(GOAL_BY_ID).length})`, 3600);
+    this.sound.play('research');
+    this.markDirty();
+  }
+
   private async exportBlueprint(): Promise<void> {
     const bp = this.state.paste;
     if (!bp) {
@@ -264,7 +279,7 @@ class App {
     const text = serializeBlueprint(bp);
     try {
       await navigator.clipboard.writeText(text);
-      this.hud.toast(`청사진 JSON을 클립보드에 복사했습니다(건물 ${bp.entries.length}개).`);
+      this.hud.toast(`청사진 JSON(v2)을 클립보드에 복사했습니다(건물 ${bp.entries.length}개 · 신호선 ${bp.wires.length}칸).`);
     } catch {
       window.prompt('클립보드 접근이 거부되었습니다. 아래 문자열을 복사하세요.', text);
     }
@@ -279,7 +294,10 @@ class App {
       return;
     }
     this.controller.setPaste(r.blueprint);
-    this.hud.toast(`청사진 가져오기: 건물 ${r.blueprint.entries.length}개 (클릭 붙여넣기 · R 회전 · Esc 취소)`, 3000);
+    this.hud.toast(
+      `청사진 가져오기: 건물 ${r.blueprint.entries.length}개 · 신호선 ${r.blueprint.wires.length}칸 (클릭 붙여넣기 · R 회전 · Esc 취소)`,
+      3000,
+    );
   }
 
   private centerOnHub(): void {
@@ -324,6 +342,8 @@ class App {
         this.engine.step();
         const done = this.engine.lastCompletedResearch;
         if (done !== null) this.onResearchDone(done);
+        const goals = this.engine.lastCompletedGoals;
+        if (goals.length > 0) this.onGoalsDone(goals);
         this.acc -= TICK_MS;
         steps++;
       }
@@ -353,6 +373,8 @@ class App {
     drones: number;
     wires: number;
     explorations: number;
+    preset: string;
+    goals: number;
     audio: string;
     muted: boolean;
   } {
@@ -367,6 +389,8 @@ class App {
       drones: w.drones.length,
       wires: this.engine.signals.wireTiles,
       explorations: w.explorations.length,
+      preset: w.preset,
+      goals: w.goals.completed.length,
       audio: this.sound.state,
       muted: this.sound.muted,
     };

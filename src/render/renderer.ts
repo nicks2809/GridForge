@@ -13,7 +13,7 @@ import {
   isTransportKind,
 } from '../sim/registry';
 import { MachineStatus } from '../sim/production';
-import { sensorReads } from '../sim/signals';
+import { chestSensorReading, sensorReads } from '../sim/signals';
 import { DX, DY } from '../sim/types';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
@@ -80,6 +80,8 @@ const COLORS = {
   lampOff: '#1d3a33',
   gate: '#283a4f',
   gateMark: '#9fd3ff',
+  stockSensor: '#2a4a5c',
+  stockBar: '#7fe0c8',
   port: '#3b3f5c',
   portPad: '#c8ccff',
   provider: '#7a3b32',
@@ -122,6 +124,7 @@ const SIMPLE_COLORS: Readonly<Record<BuildingKind, string>> = {
   generator: '#9a4a36',
   pole: '#b8a07a',
   logic_gate: '#4a6a8f',
+  chest_sensor: '#3a6a7c',
   drone_port: '#6a6fa0',
   provider_chest: '#a5503f',
   requester_chest: '#456fa8',
@@ -444,6 +447,15 @@ export class Renderer {
       const ox = ui.hoverX;
       const oy = ui.hoverY;
       const entries = paste.entries;
+      // 청사진 v2 신호선 고스트(건물 아래)
+      const pw = paste.wires;
+      if (pw.length > 0) {
+        ctx.fillStyle = COLORS.wireOn;
+        for (let i = 0; i < pw.length; i++) {
+          const wv = pw[i]!;
+          ctx.fillRect(ox + wv.dx + 0.38, oy + wv.dy + 0.38, 0.24, 0.24);
+        }
+      }
       for (let i = 0; i < entries.length; i++) {
         const en = entries[i]!;
         const ex = ox + en.dx;
@@ -531,6 +543,9 @@ export class Renderer {
         break;
       case 'logic_gate':
         this.drawLamp(b.x + 0.5 + DX[b.dir]! * 0.28, b.y + 0.5 + DY[b.dir]! * 0.28, b.signal > 0);
+        break;
+      case 'chest_sensor':
+        this.drawLamp(b.x + 0.5, b.y + 0.5, chestSensorReading(engine.world, b) > 0);
         break;
       case 'drone_port': {
         // 대기 드론 수(패드 위 점)
@@ -1030,6 +1045,21 @@ export class Renderer {
         ctx.lineTo(0.22, 0.24);
         ctx.closePath();
         ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'chest_sensor': {
+        ctx.fillStyle = COLORS.stockSensor;
+        ctx.fillRect(x + 0.12, y + 0.12, 0.76, 0.76);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(dir * HALF_PI);
+        // 정면(-y) 판독 프로브 + 재고 막대 3개
+        ctx.fillStyle = COLORS.stockBar;
+        ctx.fillRect(-0.08, -0.48, 0.16, 0.2);
+        ctx.fillRect(-0.28, 0.12, 0.12, 0.2);
+        ctx.fillRect(-0.06, 0.02, 0.12, 0.3);
+        ctx.fillRect(0.16, -0.08, 0.12, 0.4);
         ctx.restore();
         break;
       }

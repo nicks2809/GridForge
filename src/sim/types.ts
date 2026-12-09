@@ -47,6 +47,7 @@ export type BuildingKind =
   | 'pole'
   | 'belt_sensor'
   | 'logic_gate'
+  | 'chest_sensor'
   | 'drone_port'
   | 'provider_chest'
   | 'requester_chest'
@@ -104,7 +105,7 @@ export interface BuildingEntity {
   inputCursor: Direction;
   /** 채굴기/생산 설비 연속 비가동 틱(병목 표시용, 상한 IDLE_TICKS_CAP) */
   idleTicks: number;
-  /** 벨트 센서 감지 아이템 / 요청 상자 요청 아이템(null = 전체/미지정) */
+  /** 벨트 센서 감지 아이템 / 재고 센서 집계 아이템 / 요청 상자 요청 아이템(null = 전체/미지정) */
   filter: ItemId | null;
   /** 조건 게이트 비교 상수 / 요청 상자 요청 수량 */
   amount: number;
@@ -128,6 +129,31 @@ export interface HubStats {
 }
 
 export type ResearchId = 'logistics' | 'electronics' | 'electricity' | 'automation' | 'circuit_network' | 'robotics';
+
+/** 맵 생성 프리셋(매장량 배율·추가 패치 밀도) */
+export type MapPresetId = 'standard' | 'rich' | 'sparse';
+
+/** 목표(업적) id — registry.GOALS 참조 */
+export type GoalId =
+  | 'first_plates'
+  | 'first_gears'
+  | 'first_research'
+  | 'electronics'
+  | 'circuits_50'
+  | 'power_on'
+  | 'automation'
+  | 'circuit_network'
+  | 'stock_control'
+  | 'robotics'
+  | 'drone_deliveries'
+  | 'explorer'
+  | 'circuits_500'
+  | 'power_grid';
+
+export interface GoalState {
+  /** 달성한 목표와 달성 tick(달성 순서) */
+  completed: Array<[GoalId, number]>;
+}
 
 /** 드론 단계: 0 = 포트 대기(충전), 1 = 적재 이동, 2 = 하역 이동, 3 = 귀환 */
 export type DronePhase = 0 | 1 | 2 | 3;
@@ -201,7 +227,13 @@ export interface WorldState {
   mined: Int32Array;
   /** 탐사 기록(순서 = 적용 순서) */
   explorations: Exploration[];
-  /** [파생] 타일별 매장 용량(시드·좌표 해시, 세이브 미포함) */
+  /** 맵 생성 프리셋(지형·매장 용량 재생성에 사용) */
+  preset: MapPresetId;
+  /** 목표·업적 달성 상태 */
+  goals: GoalState;
+  /** 드론 하역 누적 횟수(목표 카운터) */
+  droneDeliveries: number;
+  /** [파생] 타일별 매장 용량(시드·좌표 해시·프리셋 배율, 세이브 미포함) */
   depositCap: Uint16Array;
   /** [파생] 이번 틱 신호로 정지된 건물 타일(1 = 정지, 세이브 미포함) */
   signalOff: Uint8Array;
@@ -275,6 +307,13 @@ export interface SaveSnapshotV4 {
   /** [타일 인덱스, 누적 채굴량] 희소 목록(인덱스 오름차순, 0 제외) */
   mined: Array<[number, number]>;
   explorations: Exploration[];
+}
+
+export interface SaveSnapshotV5 extends Omit<SaveSnapshotV4, 'schemaVersion'> {
+  schemaVersion: 5;
+  preset: MapPresetId;
+  goals: GoalState;
+  droneDeliveries: number;
 }
 
 export type PlaceResult = { ok: true; id: number } | { ok: false; reason: string };

@@ -1,6 +1,6 @@
-import { isControllable } from './registry';
+import { isChestKind, isControllable } from './registry';
 import { DX, DY, rotateCCW, rotateCW } from './types';
-import type { BuildingEntity, GateOp, WorldState } from './types';
+import type { BuildingEntity, GateOp, ItemId, WorldState } from './types';
 
 /** 재구성 중 신호선 칸 임시 표식 */
 const WIRED = -2;
@@ -24,6 +24,7 @@ export class SignalSystem {
   private netCount = 0;
   private wireCount = 0;
   private sensors: BuildingEntity[] = [];
+  private chestSensors: BuildingEntity[] = [];
   private gates: BuildingEntity[] = [];
   private controlled: BuildingEntity[] = [];
   /** 직전 평가에서 signalOff를 1로 설정한 타일(다음 평가 시 초기화) */
@@ -71,10 +72,12 @@ export class SignalSystem {
     const net = this.netOfTile;
     net.fill(-1);
     this.sensors = [];
+    this.chestSensors = [];
     this.gates = [];
     this.controlled = [];
     for (const b of w.buildingList) {
       if (b.kind === 'belt_sensor') this.sensors.push(b);
+      else if (b.kind === 'chest_sensor') this.chestSensors.push(b);
       else if (b.kind === 'logic_gate') this.gates.push(b);
       if (b.control !== 0 && isControllable(b.kind)) this.controlled.push(b);
     }
@@ -154,6 +157,13 @@ export class SignalSystem {
       const net = this.netAtIdx(s.x, s.y);
       if (net >= 0) values[net] = values[net]! + 1;
     }
+    for (let i = 0; i < this.chestSensors.length; i++) {
+      const s = this.chestSensors[i]!;
+      const net = this.netAtIdx(s.x, s.y);
+      if (net < 0) continue;
+      const v = chestSensorReading(w, s);
+      if (v !== 0) values[net] = values[net]! + v;
+    }
     for (let i = 0; i < this.gates.length; i++) {
       const g = this.gates[i]!;
       if (g.signal === 0) continue;
@@ -187,6 +197,24 @@ export class SignalSystem {
 /** 벨트 센서 판독: 필터(null = 전체)와 일치하는 아이템을 싣고 있으면 true */
 export function sensorReads(s: BuildingEntity): boolean {
   return s.item !== null && (s.filter === null || s.filter === s.item);
+}
+
+/**
+ * 재고 센서 판독: 정면 칸 상자(저장·공급·요청)의 보유량(필터 null = 총량, 지정 시 해당 아이템 수).
+ * 정면이 상자가 아니거나 맵 밖이면 0. 구조 캐시 없이 매 평가 점유 맵을 조회한다(철거·재배치 즉시 반영).
+ */
+export function chestSensorReading(world: WorldState, s: BuildingEntity): number {
+  const fx = s.x + DX[s.dir]!;
+  const fy = s.y + DY[s.dir]!;
+  if (fx < 0 || fy < 0 || fx >= world.width || fy >= world.height) return 0;
+  const id = world.occupancy[fy * world.width + fx]!;
+  if (id === 0) return 0;
+  const chest = world.buildings.get(id);
+  if (!chest || !isChestKind(chest.kind)) return 0;
+  if (s.filter !== null) return chest.output[s.filter] ?? 0;
+  let total = 0;
+  for (const k in chest.output) total += chest.output[k as ItemId] ?? 0;
+  return total;
 }
 
 export function gateOutput(op: GateOp, a: number, b: number, k: number): number {

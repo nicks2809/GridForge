@@ -15,7 +15,7 @@
       <canvas id="game" aria-label="GridForge 월드"></canvas>
 
       <header id="topbar">
-        <div class="brand">GridForge <span class="ver">W4</span> <span id="mode-badge" class="mode-badge"></span></div>
+        <div class="brand">GridForge <span class="ver">W5</span> <span id="mode-badge" class="mode-badge"></span></div>
         <div class="group">
           <button id="btn-pause" class="btn" title="일시정지 (Space)">⏸ 일시정지</button>
           <div id="speed-group" class="seg"></div>
@@ -24,6 +24,7 @@
         <div class="group">
           <label class="seed">시드 <input id="seed-input" type="number" min="0" step="1" /></label>
           <select id="map-size" class="select" title="새 맵 크기(초기화는 현재 크기 유지)"></select>
+          <select id="map-preset" class="select" title="새 맵 프리셋(매장량 배율·추가 패치 밀도, 초기화는 현재 프리셋 유지)"></select>
           <button id="btn-newmap" class="btn" title="입력한 시드(비우면 무작위)와 크기로 새 맵 생성">새 맵</button>
         </div>
         <div class="group">
@@ -80,6 +81,11 @@
       </aside>
 
       <aside id="research" class="panel">
+        <details open id="goals-box">
+          <summary><h3>목표</h3> <span id="goal-count" class="muted small mono"></span></summary>
+          <div id="goal-note" class="muted small"></div>
+          <div id="goal-list"></div>
+        </details>
         <details open>
           <summary><h3>연구</h3></summary>
           <div id="research-note" class="muted small"></div>
@@ -91,7 +97,7 @@
       <canvas id="minimap" aria-label="미니맵(클릭으로 이동)"></canvas>
 
       <div id="help">
-        좌클릭 배치/선택 · 드래그 연속 배치 · 우클릭 철거 · 1~9/G/P 건물 · L 신호선 · E 센서 · T 게이트 · U/I/O 드론 · X 철거 · B 청사진 ·
+        좌클릭 배치/선택 · 드래그 연속 배치 · 우클릭 철거 · 1~9/G/P 건물 · L 신호선 · E 센서 · T 게이트 · K 재고 센서 · U/I/O 드론 · X 철거 · B 청사진 ·
         R 회전 · Q 스포이드 · Ctrl+Z/Y · H 병목 · M 소리 · Esc 취소 · Space 일시정지 · -/= 배속 · WASD 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
       </div>
       <div id="toast" role="status" aria-live="polite"></div>

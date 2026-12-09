@@ -302,6 +302,7 @@ export function acceptItem(
     case 'pole':
     case 'requester_chest':
     case 'logic_gate':
+    case 'chest_sensor':
     case 'drone_port':
       return false;
     default:

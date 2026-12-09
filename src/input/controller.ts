@@ -24,6 +24,7 @@ export type ToolId =
   | 'wire'
   | 'belt_sensor'
   | 'logic_gate'
+  | 'chest_sensor'
   | 'drone_port'
   | 'provider_chest'
   | 'requester_chest'
@@ -46,6 +47,7 @@ export const TOOL_ORDER: readonly ToolId[] = [
   'wire',
   'belt_sensor',
   'logic_gate',
+  'chest_sensor',
   'drone_port',
   'provider_chest',
   'requester_chest',
@@ -69,6 +71,7 @@ export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
   wire: 'KeyL',
   belt_sensor: 'KeyE',
   logic_gate: 'KeyT',
+  chest_sensor: 'KeyK',
   drone_port: 'KeyU',
   provider_chest: 'KeyI',
   requester_chest: 'KeyO',
@@ -371,7 +374,7 @@ export class InputController {
     const bp = this.state.paste;
     if (!bp) return;
     const r = this.getHistory().pasteBlueprint(bp, x, y);
-    if (r.ok) this.cb.onToast(`청사진 배치: 건물 ${r.placed}개`);
+    if (r.ok) this.cb.onToast(r.wires > 0 ? `청사진 배치: 건물 ${r.placed}개 · 신호선 ${r.wires}칸` : `청사진 배치: 건물 ${r.placed}개`);
     else this.cb.onToast(r.reason);
     this.cb.onSound?.(r.ok ? 'place' : 'error');
     this.refreshPaste();
@@ -433,7 +436,7 @@ export class InputController {
     this.state.selecting = false;
     const bp = captureBlueprint(this.getEngine().world, this.state.selX, this.state.selY, this.state.hoverX, this.state.hoverY);
     if (!bp) {
-      this.cb.onToast('선택 영역에 복사할 건물이 없습니다.');
+      this.cb.onToast('선택 영역에 복사할 건물·신호선이 없습니다.');
       return;
     }
     if (bp.width > BLUEPRINT_MAX_SIZE || bp.height > BLUEPRINT_MAX_SIZE) {
@@ -442,7 +445,7 @@ export class InputController {
       return;
     }
     this.setPaste(bp);
-    this.cb.onToast(`청사진 복사: 건물 ${bp.entries.length}개 (클릭 붙여넣기 · R 회전 · Esc/우클릭 취소)`);
+    this.cb.onToast(`청사진 복사: 건물 ${bp.entries.length}개 · 신호선 ${bp.wires.length}칸 (클릭 붙여넣기 · R 회전 · Esc/우클릭 취소)`);
   }
 
   private onWheel(e: WheelEvent): void {

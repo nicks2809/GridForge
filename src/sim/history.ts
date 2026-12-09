@@ -34,7 +34,7 @@ export interface HistoryResult {
   failed: number;
 }
 
-export type PasteResult = { ok: true; placed: number } | { ok: false; reason: string };
+export type PasteResult = { ok: true; placed: number; wires: number } | { ok: false; reason: string };
 
 export const HISTORY_LIMIT = 200;
 
@@ -42,6 +42,8 @@ export class CommandHistory {
   private readonly undoStack: Entry[] = [];
   private readonly redoStack: Entry[] = [];
   private batch: Entry | null = null;
+  /** undo/redo 처리 중인 항목(스택 밖에 있으므로 id 재매핑 대상에 별도 포함) */
+  private inFlight: Entry | null = null;
 
   constructor(
     private readonly engine: SimulationEngine,
@@ -103,6 +105,7 @@ export class CommandHistory {
     fix(this.undoStack);
     fix(this.redoStack);
     if (this.batch) fix([this.batch]);
+    if (this.inFlight) fix([this.inFlight]); // 같은 항목 안 후속 레코드(붙여넣기의 레시피·설정 등)
   }
 
   private buildingIs(x: number, y: number, id: number) {
@@ -177,13 +180,14 @@ export class CommandHistory {
     return true;
   }
 
-  /** 청사진 붙여넣기(all-or-nothing 사전 검증 후 1개 이력 항목으로 기록) */
+  /** 청사진 붙여넣기(all-or-nothing 사전 검증 후 배치 → 레시피 → 설정 → 신호선을 1개 이력 항목으로 기록) */
   pasteBlueprint(bp: Blueprint, ox: number, oy: number): PasteResult {
     const plan = planPaste(this.engine, bp, ox, oy);
     if (!plan.ok) return plan;
     const nested = this.batch !== null;
     this.beginBatch('청사진 붙여넣기');
     let placed = 0;
+    let wires = 0;
     for (const e of bp.entries) {
       const x = ox + e.dx;
       const y = oy + e.dy;
@@ -191,9 +195,16 @@ export class CommandHistory {
       placed++;
       const b = this.engine.getBuildingAt(x, y);
       if (b && isMachineKind(b.kind) && e.recipe !== null && b.recipe !== e.recipe) this.setRecipe(x, y, e.recipe);
+      if (b && Object.keys(e.config).length > 0) this.configure(x, y, e.config); // 변경분만 기록됨
+    }
+    for (const wv of bp.wires) {
+      const x = ox + wv.dx;
+      const y = oy + wv.dy;
+      if (this.engine.hasWire(x, y)) continue; // 기존 신호선 재사용
+      if (this.placeWire(x, y).ok) wires++;
     }
     if (!nested) this.endBatch();
-    return { ok: true, placed };
+    return { ok: true, placed, wires };
   }
 
   // ---- 역연산 ----
@@ -267,12 +278,14 @@ export class CommandHistory {
     const entry = this.undoStack.pop();
     if (!entry) return { ok: false, label: '', failed: 0 };
     let failed = 0;
+    this.inFlight = entry;
     for (let i = entry.recs.length - 1; i >= 0; i--) {
       const r = entry.recs[i]!;
       if (!r.done) continue;
       if (this.undoRec(r)) r.done = false;
       else failed++;
     }
+    this.inFlight = null;
     this.redoStack.push(entry);
     return { ok: failed === 0, label: entry.label, failed };
   }
@@ -282,11 +295,13 @@ export class CommandHistory {
     const entry = this.redoStack.pop();
     if (!entry) return { ok: false, label: '', failed: 0 };
     let failed = 0;
+    this.inFlight = entry;
     for (const r of entry.recs) {
       if (r.done) continue;
       if (this.redoRec(r)) r.done = true;
       else failed++;
     }
+    this.inFlight = null;
     this.undoStack.push(entry);
     return { ok: failed === 0, label: entry.label, failed };
   }

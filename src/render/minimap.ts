@@ -32,6 +32,7 @@ const KIND_HEX: Readonly<Record<BuildingKind, string>> = {
   generator: '#e0663f',
   pole: '#d9c39a',
   logic_gate: '#9fd3ff',
+  chest_sensor: '#7fe0c8',
   drone_port: '#c8ccff',
   provider_chest: '#ff8f6b',
   requester_chest: '#7fb2ff',

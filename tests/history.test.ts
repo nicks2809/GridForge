@@ -159,13 +159,18 @@ describe('CommandHistory (실행 취소/다시 실행)', () => {
     h.place('belt', 3, 2, 1);
     const bp = captureBlueprint(e.world, 2, 2, 3, 2)!;
     const r = h.pasteBlueprint(bp, 10, 10);
-    expect(r).toEqual({ ok: true, placed: 2 });
+    expect(r).toEqual({ ok: true, placed: 2, wires: 0 });
     expect(e.getBuildingAt(10, 10)?.recipe).toBe('copper_cable');
     expect(h.undoLabel).toBe('청사진 붙여넣기');
     h.undo();
     expect(e.getBuildingAt(10, 10)).toBeNull();
     expect(e.getBuildingAt(11, 10)).toBeNull();
     expect(e.getBuildingAt(2, 2)?.kind).toBe('assembler');
+    // 회귀: 다시 실행 시 재생성된 건물(새 id)에 같은 항목의 레시피 레코드가 재매핑되어 적용된다
+    expect(h.redo()).toEqual({ ok: true, label: '청사진 붙여넣기', failed: 0 });
+    expect(e.getBuildingAt(10, 10)?.recipe).toBe('copper_cable');
+    expect(h.undo().ok).toBe(true);
+    expect(e.getBuildingAt(10, 10)).toBeNull();
   });
 
   it('신호선 드래그(배치 묶음)는 한 번에 취소·다시 실행되고 비용이 환불·재차감된다', () => {

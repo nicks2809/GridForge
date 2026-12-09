@@ -1,6 +1,6 @@
-import { DEPOSIT_MAX, DEPOSIT_MIN, EXPLORE_BASE_COST, EXPLORE_COST_STEP, RESOURCE_BY_CODE, resourceCode } from './registry';
+import { DEPOSIT_MAX, DEPOSIT_MIN, EXPLORE_BASE_COST, EXPLORE_COST_STEP, MAP_PRESETS, RESOURCE_BY_CODE, resourceCode } from './registry';
 import { hubOrigin, mulberry32 } from './worldGen';
-import type { Exploration, ItemStacks, ResourceType, WorldState } from './types';
+import type { Exploration, ItemStacks, MapPresetId, ResourceType, WorldState } from './types';
 
 /**
  * 유한 매장량과 신규 패치 탐사(결정론, DOM 비의존).
@@ -20,12 +20,13 @@ function hash32(seed: number, i: number): number {
   return (h ^ (h >>> 16)) >>> 0;
 }
 
-/** 시드 기반 타일별 매장 용량 배열(파생 상태) */
-export function computeDepositCaps(seed: number, width: number, height: number): Uint16Array {
+/** 시드 기반 타일별 매장 용량 배열(파생 상태). 프리셋 배율 적용(표준 = 기존과 동일). */
+export function computeDepositCaps(seed: number, width: number, height: number, preset: MapPresetId = 'standard'): Uint16Array {
   const n = width * height;
   const caps = new Uint16Array(n);
   const span = DEPOSIT_MAX - DEPOSIT_MIN + 1;
-  for (let i = 0; i < n; i++) caps[i] = DEPOSIT_MIN + (hash32(seed, i) % span);
+  const mul = MAP_PRESETS[preset].depositMul;
+  for (let i = 0; i < n; i++) caps[i] = Math.floor((DEPOSIT_MIN + (hash32(seed, i) % span)) * mul);
   return caps;
 }
 

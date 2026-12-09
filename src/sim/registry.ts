@@ -1,4 +1,18 @@
-import type { BuildingKind, GateOp, ItemId, ItemStacks, MachineKind, RecipeClass, RecipeId, ResearchId, ResourceType } from './types';
+import type {
+  BuildingConfig,
+  BuildingEntity,
+  BuildingKind,
+  GateOp,
+  GoalId,
+  ItemId,
+  ItemStacks,
+  MachineKind,
+  MapPresetId,
+  RecipeClass,
+  RecipeId,
+  ResearchId,
+  ResourceType,
+} from './types';
 
 /** 고정 시뮬레이션 틱 속도 */
 export const TPS = 20;
@@ -371,6 +385,19 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     powerSupply: 0,
     speed: 1,
   },
+  chest_sensor: {
+    kind: 'chest_sensor',
+    name: '재고 센서',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '정면 상자(저장·공급·요청)의 보유량(필터 없음 = 총량)을 자기 칸 신호선에 정수로 출력합니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
   drone_port: {
     kind: 'drone_port',
     name: '드론 포트',
@@ -475,6 +502,43 @@ export function isControllable(kind: BuildingKind): boolean {
   return isTransportKind(kind) || isMinerKind(kind) || isMachineKind(kind) || kind === 'chest' || kind === 'requester_chest';
 }
 
+/** 아이템 필터 설정을 가지는 건물(벨트 센서·재고 센서·요청 상자) */
+export function hasFilter(kind: BuildingKind): boolean {
+  return kind === 'belt_sensor' || kind === 'chest_sensor' || kind === 'requester_chest';
+}
+
+/** `amount` 설정 상한(요청 상자 = 상자 용량, 조건 게이트 = 비교 상수 상한, 그 외 = -1 설정 불가) */
+export function amountMaxOf(kind: BuildingKind): number {
+  return kind === 'requester_chest' ? CHEST_CAPACITY : kind === 'logic_gate' ? GATE_CONST_MAX : -1;
+}
+
+/** 건물 설정의 현재값(종류별 적용 항목만) */
+export function buildingConfigOf(b: BuildingEntity): BuildingConfig {
+  const c: BuildingConfig = {};
+  if (hasFilter(b.kind)) c.filter = b.filter;
+  if (amountMaxOf(b.kind) >= 0) c.amount = b.amount;
+  if (b.kind === 'logic_gate') c.gateOp = b.gateOp;
+  if (isControllable(b.kind)) c.control = b.control;
+  return c;
+}
+
+/** 설정 패치가 건물 종류에 적용 가능하고 값이 범위 안인지(엔진·청사진 공용 규칙) */
+export function isValidConfig(kind: BuildingKind, patch: BuildingConfig): boolean {
+  if (patch.filter !== undefined) {
+    if (!hasFilter(kind)) return false;
+    if (patch.filter !== null && !isItemId(patch.filter)) return false;
+  }
+  if (patch.amount !== undefined) {
+    const max = amountMaxOf(kind);
+    if (max < 0 || !Number.isInteger(patch.amount) || patch.amount < 0 || patch.amount > max) return false;
+  }
+  if (patch.gateOp !== undefined && (kind !== 'logic_gate' || !isGateOp(patch.gateOp))) return false;
+  if (patch.control !== undefined) {
+    if (!isControllable(kind) || (patch.control !== 0 && patch.control !== 1 && patch.control !== 2)) return false;
+  }
+  return true;
+}
+
 export const GATE_OPS: readonly GateOp[] = ['and', 'or', 'not', 'gt', 'lt', 'eq'];
 export const GATE_OP_LABELS: Readonly<Record<GateOp, string>> = {
   and: 'A AND B',
@@ -510,6 +574,7 @@ export const BUILDABLE_KINDS: readonly BuildingKind[] = [
   'pole',
   'belt_sensor',
   'logic_gate',
+  'chest_sensor',
   'drone_port',
   'provider_chest',
   'requester_chest',
@@ -532,6 +597,7 @@ export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
   pole: { iron_plate: 2, copper_cable: 2 },
   belt_sensor: { iron_plate: 2, circuit: 1 },
   logic_gate: { iron_plate: 2, copper_cable: 2, circuit: 2 },
+  chest_sensor: { iron_plate: 2, circuit: 1 },
   drone_port: { iron_plate: 20, gear: 10, circuit: 10 },
   provider_chest: { iron_plate: 6, circuit: 1 },
   requester_chest: { iron_plate: 6, circuit: 2 },
@@ -601,10 +667,10 @@ export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
   circuit_network: {
     id: 'circuit_network',
     name: '회로망',
-    description: '신호선·벨트 센서·조건 게이트를 해금합니다(벨트/설비 on/off 제어).',
+    description: '신호선·벨트 센서·재고 센서·조건 게이트를 해금합니다(벨트/설비 on/off 제어).',
     cost: { iron_plate: 30, gear: 10, circuit: 25 },
     requires: ['electronics'],
-    unlocksBuildings: ['belt_sensor', 'logic_gate'],
+    unlocksBuildings: ['belt_sensor', 'logic_gate', 'chest_sensor'],
     unlocksRecipes: [],
   },
   robotics: {
@@ -635,3 +701,82 @@ export const RECIPE_UNLOCKED_BY: Readonly<Partial<Record<RecipeId, ResearchId>>>
   for (const id of RESEARCH_IDS) for (const r of RESEARCH[id].unlocksRecipes) map[r] = id;
   return map;
 })();
+
+// ---- 맵 프리셋 ----
+
+export interface MapPresetSpec {
+  id: MapPresetId;
+  name: string;
+  description: string;
+  /** 타일 매장 용량 배율(표준 1) */
+  depositMul: number;
+  /** 원거리 추가 패치 수 배율(표준 1, 보장 패치 3개는 전 프리셋 동일) */
+  patchMul: number;
+}
+
+export const MAP_PRESET_IDS: readonly MapPresetId[] = ['standard', 'rich', 'sparse'];
+
+export const MAP_PRESETS: Readonly<Record<MapPresetId, MapPresetSpec>> = {
+  standard: { id: 'standard', name: '표준', description: '기본 매장량과 패치 밀도', depositMul: 1, patchMul: 1 },
+  rich: { id: 'rich', name: '풍부', description: '매장량 2배 · 추가 패치 1.6배', depositMul: 2, patchMul: 1.6 },
+  sparse: { id: 'sparse', name: '희소', description: '매장량 0.5배 · 추가 패치 0.5배', depositMul: 0.5, patchMul: 0.5 },
+};
+
+export function isMapPresetId(v: unknown): v is MapPresetId {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(MAP_PRESETS, v);
+}
+
+// ---- 목표·업적 ----
+
+/** 목표 달성 조건(데이터 주도) */
+export type GoalCondition =
+  | { type: 'deliver'; item: ItemId; amount: number }
+  | { type: 'research'; id: ResearchId }
+  | { type: 'researchCount'; count: number }
+  | { type: 'build'; kind: BuildingKind; count: number }
+  | { type: 'power'; supply: number }
+  | { type: 'drone'; count: number }
+  | { type: 'explore'; count: number };
+
+export interface GoalSpec {
+  id: GoalId;
+  /** 단계(1부터, HUD는 미달성 목표가 남은 가장 낮은 단계를 표시) */
+  stage: number;
+  name: string;
+  description: string;
+  condition: GoalCondition;
+}
+
+/** 목표 평가 주기(틱) */
+export const GOAL_CHECK_INTERVAL = 20;
+
+export const GOAL_STAGE_NAMES: readonly string[] = ['', '기초 생산', '전자공학과 전력', '자동화', '물류 네트워크', '대규모 공장'];
+
+export const GOALS: readonly GoalSpec[] = [
+  { id: 'first_plates', stage: 1, name: '첫 철판', description: '허브에 철판 100개 납품', condition: { type: 'deliver', item: 'iron_plate', amount: 100 } },
+  { id: 'first_gears', stage: 1, name: '톱니 공장', description: '허브에 톱니바퀴 50개 납품', condition: { type: 'deliver', item: 'gear', amount: 50 } },
+  { id: 'first_research', stage: 1, name: '첫 연구', description: '연구 1종 완료', condition: { type: 'researchCount', count: 1 } },
+  { id: 'electronics', stage: 2, name: '전자공학', description: '연구 「전자공학」 완료', condition: { type: 'research', id: 'electronics' } },
+  { id: 'circuits_50', stage: 2, name: '회로 생산', description: '허브에 회로 50개 납품', condition: { type: 'deliver', item: 'circuit', amount: 50 } },
+  { id: 'power_on', stage: 2, name: '전력 가동', description: '전력 공급 12 이상으로 설비 가동', condition: { type: 'power', supply: 12 } },
+  { id: 'automation', stage: 3, name: '전기 자동화', description: '연구 「전기 자동화」 완료', condition: { type: 'research', id: 'automation' } },
+  { id: 'circuit_network', stage: 3, name: '회로망', description: '연구 「회로망」 완료', condition: { type: 'research', id: 'circuit_network' } },
+  { id: 'stock_control', stage: 3, name: '재고 관리', description: '재고 센서 1기 설치', condition: { type: 'build', kind: 'chest_sensor', count: 1 } },
+  { id: 'robotics', stage: 4, name: '로보틱스', description: '연구 「로보틱스」 완료', condition: { type: 'research', id: 'robotics' } },
+  { id: 'drone_deliveries', stage: 4, name: '하늘길 물류', description: '드론 하역 20회', condition: { type: 'drone', count: 20 } },
+  { id: 'explorer', stage: 4, name: '탐사가', description: '신규 자원 패치 탐사 1회', condition: { type: 'explore', count: 1 } },
+  { id: 'circuits_500', stage: 5, name: '회로 공장', description: '허브에 회로 500개 납품', condition: { type: 'deliver', item: 'circuit', amount: 500 } },
+  { id: 'power_grid', stage: 5, name: '발전 단지', description: '전력 공급 96 이상(발전기 8기)으로 설비 가동', condition: { type: 'power', supply: 96 } },
+];
+
+export const GOAL_IDS: readonly GoalId[] = GOALS.map((g) => g.id);
+
+export const GOAL_BY_ID: Readonly<Record<GoalId, GoalSpec>> = (() => {
+  const map = {} as Record<GoalId, GoalSpec>;
+  for (const g of GOALS) map[g.id] = g;
+  return map;
+})();
+
+export function isGoalId(v: unknown): v is GoalId {
+  return typeof v === 'string' && Object.prototype.hasOwnProperty.call(GOAL_BY_ID, v);
+}

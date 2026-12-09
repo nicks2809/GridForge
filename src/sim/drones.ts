@@ -124,7 +124,7 @@ export class DroneSystem {
       if (dist <= speed) {
         d.x = tx;
         d.y = ty;
-        arrive(d, target);
+        arrive(w, d, target);
       } else {
         d.x += (dx / dist) * speed;
         d.y += (dy / dist) * speed;
@@ -230,7 +230,7 @@ function cancel(d: DroneState): void {
   d.count = 0;
 }
 
-function arrive(d: DroneState, target: BuildingEntity): void {
+function arrive(w: WorldState, d: DroneState, target: BuildingEntity): void {
   if (d.phase === 1) {
     const item = d.item!;
     const have = target.output[item] ?? 0;
@@ -250,6 +250,7 @@ function arrive(d: DroneState, target: BuildingEntity): void {
     const room = CHEST_CAPACITY - stackTotal(target.output);
     const put = Math.min(d.count, Math.max(0, room));
     if (put > 0) target.output[item] = (target.output[item] ?? 0) + put;
+    w.droneDeliveries += 1; // 목표 카운터(모드 무관 누적)
     cancel(d); // 잔여분(예약으로 발생하지 않음)은 소멸
     return;
   }

@@ -1,8 +1,8 @@
-import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_WIDTH, STATS_BUCKET_COUNT, STATS_HISTORY_COUNT } from './registry';
+import { BUILDINGS, ITEM_IDS, MAP_HEIGHT, MAP_PRESETS, MAP_WIDTH, STATS_BUCKET_COUNT, STATS_HISTORY_COUNT } from './registry';
 import { createInventory } from './economy';
 import { computeDepositCaps } from './deposits';
 import { createResearchState } from './research';
-import type { BuildingEntity, BuildingKind, Direction, HubStats, ItemId, WorldState } from './types';
+import type { BuildingEntity, BuildingKind, Direction, HubStats, ItemId, MapPresetId, WorldState } from './types';
 
 /** 시드 기반 32비트 PRNG(mulberry32). 반환값 범위 [0, 1). */
 export function mulberry32(seed: number): () => number {
@@ -51,18 +51,19 @@ function stampPatch(
 }
 
 /**
- * 시드로부터 자원 지형을 생성한다(동일 시드 = 동일 결과).
- * 허브 주변 3방향에 철/구리/석탄 패치를 보장한다.
+ * 시드로부터 자원 지형을 생성한다(동일 시드·프리셋 = 동일 결과).
+ * 허브 주변 3방향에 철/구리/석탄 패치를 보장한다(전 프리셋 동일). 프리셋은 원거리 추가 패치 수만 바꾼다.
  */
-export function generateResources(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT): Uint8Array {
+export function generateResources(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT, preset: MapPresetId = 'standard'): Uint8Array {
   const rng = mulberry32(seed);
   const res = new Uint8Array(width * height);
   const hub = hubOrigin(width, height);
   const hcx = hub.x + 0.5;
   const hcy = hub.y + 0.5;
 
-  // 원거리 추가 패치(보장 패치가 덮어쓰도록 먼저 배치). 개수는 면적 비례(64×64 = 10개).
-  const extraPatches = Math.max(1, Math.round((EXTRA_PATCH_COUNT * width * height) / (MAP_WIDTH * MAP_HEIGHT)));
+  // 원거리 추가 패치(보장 패치가 덮어쓰도록 먼저 배치). 개수는 면적 비례(64×64 표준 = 10개) × 프리셋 배율.
+  const mul = MAP_PRESETS[preset].patchMul;
+  const extraPatches = Math.max(1, Math.round((EXTRA_PATCH_COUNT * width * height * mul) / (MAP_WIDTH * MAP_HEIGHT)));
   for (let i = 0; i < extraPatches; i++) {
     const code = 1 + Math.floor(rng() * 3);
     let cx = 0;
@@ -146,15 +147,16 @@ export function stampOccupancy(world: WorldState, b: BuildingEntity, value: numb
 /**
  * 신규 월드 생성(자원 지형 + 중앙 허브 + 시작 재고).
  * @param sandbox true면 건설 비용·해금을 무시한다(헤드리스 기본값, 하위 호환).
+ * @param preset 맵 프리셋(매장량 배율·추가 패치 밀도, 기본 표준)
  */
-export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT, sandbox = true): WorldState {
+export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT, sandbox = true, preset: MapPresetId = 'standard'): WorldState {
   const normalizedSeed = seed >>> 0;
   const world: WorldState = {
     seed: normalizedSeed,
     width,
     height,
     tick: 0,
-    resources: generateResources(normalizedSeed, width, height),
+    resources: generateResources(normalizedSeed, width, height, preset),
     occupancy: new Int32Array(width * height),
     buildings: new Map(),
     buildingList: [],
@@ -169,7 +171,10 @@ export function createWorld(seed: number, width = MAP_WIDTH, height = MAP_HEIGHT
     nextDroneId: 1,
     mined: new Int32Array(width * height),
     explorations: [],
-    depositCap: computeDepositCaps(normalizedSeed, width, height),
+    preset,
+    goals: { completed: [] },
+    droneDeliveries: 0,
+    depositCap: computeDepositCaps(normalizedSeed, width, height, preset),
     signalOff: new Uint8Array(width * height),
   };
   const origin = hubOrigin(width, height);

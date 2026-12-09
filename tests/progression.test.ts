@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { BUILDABLE_KINDS, ITEM_IDS, RECIPE_IDS, RESEARCH, RESEARCH_IDS } from '../src/sim/registry';
+import { BUILDABLE_KINDS, GOALS, GOAL_CHECK_INTERVAL, ITEM_IDS, RECIPE_IDS, RESEARCH, RESEARCH_IDS } from '../src/sim/registry';
 import type { BuildingKind, Direction, ResearchId } from '../src/sim/types';
 import { setResource } from './helpers';
 
@@ -41,7 +41,7 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
 
   it('시작 재고로 채굴·제련·조립 라인을 짓고 연구 6종을 완료해 모든 건물을 해금한다', () => {
     const e = SimulationEngine.create(31337, { sandbox: false });
-    const week4Kinds: BuildingKind[] = ['belt_sensor', 'logic_gate', 'drone_port', 'provider_chest', 'requester_chest'];
+    const week4Kinds: BuildingKind[] = ['belt_sensor', 'logic_gate', 'chest_sensor', 'drone_port', 'provider_chest', 'requester_chest'];
     expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([
       'splitter',
       'tunnel_in',
@@ -155,5 +155,15 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     assertInventoryValid(e);
     console.log(`[progression] 회로망·로보틱스 완료 및 드론 포트 건설 tick=${e.tick}`);
     expect(e.tick).toBeLessThan(30 * 60 * 20);
+
+    // 5주차: 진행 모드 목표 추적 — 연구 목표가 연구 완료 직후 평가 주기(20틱) 안에 달성 기록된다
+    e.stepMany(GOAL_CHECK_INTERVAL);
+    const done = new Map(e.world.goals.completed);
+    for (const id of ['first_research', 'electronics', 'automation', 'circuit_network', 'robotics'] as const) expect(done.has(id)).toBe(true);
+    expect(done.get('first_research')!).toBeLessThanOrEqual(done.get('electronics')!);
+    expect(done.get('circuit_network')!).toBeLessThan(done.get('robotics')!);
+    const ticks = e.world.goals.completed.map(([, t]) => t);
+    expect(ticks).toEqual([...ticks].sort((a, b) => a - b));
+    console.log(`[progression] 목표 달성 ${e.world.goals.completed.length}/${GOALS.length}: ${e.world.goals.completed.map(([id, t]) => `${id}@${t}`).join(', ')}`);
   });
 });

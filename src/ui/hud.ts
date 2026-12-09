@@ -5,8 +5,12 @@ import {
   GATE_CONST_MAX,
   GATE_OPS,
   GATE_OP_LABELS,
+  GOALS,
+  GOAL_STAGE_NAMES,
   ITEMS,
   ITEM_IDS,
+  MAP_PRESETS,
+  MAP_PRESET_IDS,
   RECIPES,
   RESEARCH,
   RESEARCH_IDS,
@@ -19,11 +23,24 @@ import {
 import { MACHINE_STATUS_LABELS, MachineStatus, deliveryHistory, deliveryRatePerMinute, stackTotal } from '../sim/production';
 import { formatCost, researchFraction, researchStatus } from '../sim/research';
 import { remainingByResource } from '../sim/deposits';
-import { sensorReads } from '../sim/signals';
+import { chestSensorReading, sensorReads } from '../sim/signals';
+import { currentGoalStage, isGoalCompleted } from '../sim/goals';
 import type { ResearchStatus } from '../sim/research';
 import type { SimulationEngine } from '../sim/engine';
 import type { CommandHistory } from '../sim/history';
-import type { BuildingConfig, BuildingEntity, ControlMode, GateOp, ItemId, ItemStacks, RecipeId, ResearchId, ResourceType } from '../sim/types';
+import type {
+  BuildingConfig,
+  BuildingEntity,
+  ControlMode,
+  GateOp,
+  GoalId,
+  ItemId,
+  ItemStacks,
+  MapPresetId,
+  RecipeId,
+  ResearchId,
+  ResourceType,
+} from '../sim/types';
 import { TOOL_ORDER, toolBuildingKind, toolKeyLabel, toolMatches } from '../input/controller';
 import type { InteractionState, ToolId } from '../input/controller';
 
@@ -49,6 +66,7 @@ const TOOL_LABELS: Record<ToolId, string> = {
   wire: '신호선',
   belt_sensor: '센서',
   logic_gate: '게이트',
+  chest_sensor: '재고 센서',
   drone_port: '드론 포트',
   provider_chest: '공급 상자',
   requester_chest: '요청 상자',
@@ -70,6 +88,7 @@ const TOOL_SWATCH: Record<ToolId, string> = {
   wire: '#6effaa',
   belt_sensor: '#5dd6a0',
   logic_gate: '#9fd3ff',
+  chest_sensor: '#7fe0c8',
   drone_port: '#c8ccff',
   provider_chest: '#ff8f6b',
   requester_chest: '#7fb2ff',
@@ -91,6 +110,7 @@ const TOOL_TITLES: Record<ToolId, string> = {
   wire: '드래그로 신호선을 칠합니다(건물 아래에도 가능). 우클릭 드래그 = 신호선 철거. 4방향 인접 칸이 하나의 네트워크.',
   belt_sensor: BUILDINGS.belt_sensor.description,
   logic_gate: BUILDINGS.logic_gate.description,
+  chest_sensor: `${BUILDINGS.chest_sensor.description} 비교 게이트(A > K / A < K)와 결합해 재고 임계치로 벨트·설비를 제어하세요.`,
   drone_port: BUILDINGS.drone_port.description,
   provider_chest: BUILDINGS.provider_chest.description,
   requester_chest: BUILDINGS.requester_chest.description,
@@ -112,7 +132,7 @@ export interface HudCallbacks {
   onTool(tool: ToolId): void;
   onTogglePause(): void;
   onSpeed(speed: number): void;
-  onNewMap(seed: number | null, size: number): void;
+  onNewMap(seed: number | null, size: number, preset: MapPresetId): void;
   onSave(): void;
   onReset(): void;
   onRecipe(recipe: RecipeId | null): void;
@@ -169,6 +189,12 @@ interface ResearchRow {
   bars: Array<{ item: ItemId; need: number; fill: HTMLElement; text: HTMLElement }>;
 }
 
+interface GoalRow {
+  root: HTMLElement;
+  fill: HTMLElement;
+  text: HTMLElement;
+}
+
 /** DOM 오버레이 HUD. 노드는 생성 시 1회 구성하고 update()에서는 텍스트·클래스만 갱신한다. */
 export class Hud {
   private readonly pauseBtn = must<HTMLButtonElement>('btn-pause');
@@ -199,6 +225,10 @@ export class Hud {
   private readonly researchRows = new Map<ResearchId, ResearchRow>();
   private readonly researchNote = must<HTMLElement>('research-note');
   private readonly mapSize = must<HTMLSelectElement>('map-size');
+  private readonly mapPreset = must<HTMLSelectElement>('map-preset');
+  private readonly goalRows = new Map<GoalId, GoalRow>();
+  private readonly goalCount = must<HTMLElement>('goal-count');
+  private readonly goalNote = must<HTMLElement>('goal-note');
   private readonly muteBtn = must<HTMLButtonElement>('btn-mute');
   private readonly inspConfig = must<HTMLElement>('insp-config');
   private readonly exploreRows = new Map<ResourceType, { btn: HTMLButtonElement; left: HTMLElement }>();
@@ -206,6 +236,10 @@ export class Hud {
   private inspBottom = '';
   /** 상단 바 높이(줄바꿈 포함) → 좌우 패널 시작 위치(--hud-top) 동기화 */
   private readonly topbarRo: ResizeObserver;
+  /** 하단 툴바 높이(줄바꿈 포함) → 우측 패널·토스트 하단 위치(--hud-bottom) 동기화 */
+  private readonly toolbarRo: ResizeObserver;
+  /** 토스트 줄(최대 3줄, 줄별 만료 시각) — 연속 알림(세이브 변환 직후 목표 달성 등)이 서로 덮어쓰지 않도록 */
+  private toastLines: Array<{ text: string; until: number }> = [];
   private readonly cleanups: Array<() => void> = [];
   private readonly histScratch: number[] = [];
   private recipeKey = '';
@@ -220,6 +254,13 @@ export class Hud {
       this.syncInspectorBottom();
     });
     this.topbarRo.observe(topbar);
+    const toolbarEl = must<HTMLElement>('toolbar');
+    this.toolbarRo = new ResizeObserver(() => {
+      // 툴바는 하단 34px에 고정 → 점유 높이 = 34 + 툴바 높이 + 여백 8(1줄일 때 기존 96px 유지)
+      const h = Math.max(96, Math.round(34 + toolbarEl.getBoundingClientRect().height + 8));
+      document.documentElement.style.setProperty('--hud-bottom', `${h}px`);
+    });
+    this.toolbarRo.observe(toolbarEl);
     this.on(this.pauseBtn, 'click', () => cb.onTogglePause());
 
     const speedGroup = must<HTMLElement>('speed-group');
@@ -234,12 +275,39 @@ export class Hud {
     this.on(must('btn-newmap'), 'click', () => {
       const raw = this.seedInput.value.trim();
       const n = raw === '' ? null : Number(raw);
-      cb.onNewMap(n !== null && Number.isFinite(n) ? Math.floor(Math.abs(n)) : null, Number(this.mapSize.value) || 64);
+      cb.onNewMap(
+        n !== null && Number.isFinite(n) ? Math.floor(Math.abs(n)) : null,
+        Number(this.mapSize.value) || 64,
+        (this.mapPreset.value as MapPresetId) || 'standard',
+      );
     });
     for (const size of MAP_SIZES) {
       const opt = el('option', undefined, `${size}×${size}`);
       opt.value = String(size);
       this.mapSize.appendChild(opt);
+    }
+    for (const id of MAP_PRESET_IDS) {
+      const opt = el('option', undefined, MAP_PRESETS[id].name);
+      opt.value = id;
+      opt.title = MAP_PRESETS[id].description;
+      this.mapPreset.appendChild(opt);
+    }
+    const goalList = must<HTMLElement>('goal-list');
+    for (const g of GOALS) {
+      const root = el('div', 'goal-item');
+      root.dataset.stage = String(g.stage);
+      root.title = g.description;
+      const head = el('div', 'goal-head');
+      head.append(el('span', 'gname', g.name), el('span', 'gdesc', g.description));
+      const line = el('div', 'goal-bar');
+      const track = el('div', 'rtrack');
+      const fill = el('div', 'rfill');
+      track.appendChild(fill);
+      const text = el('span', 'rbar-text mono', '0/0');
+      line.append(track, text);
+      root.append(head, line);
+      goalList.appendChild(root);
+      this.goalRows.set(g.id, { root, fill, text });
     }
     this.on(this.muteBtn, 'click', () => cb.onToggleMute());
     const explore = must<HTMLElement>('explore-list');
@@ -349,6 +417,7 @@ export class Hud {
     for (const c of this.cleanups) c();
     this.cleanups.length = 0;
     this.topbarRo.disconnect();
+    this.toolbarRo.disconnect();
     window.clearTimeout(this.toastTimer);
   }
 
@@ -360,6 +429,10 @@ export class Hud {
     this.mapSize.value = String(size);
   }
 
+  setPreset(preset: MapPresetId): void {
+    this.mapPreset.value = preset;
+  }
+
   setMuted(muted: boolean): void {
     this.muteBtn.textContent = muted ? '🔇 소리 끔' : '🔊 소리';
     this.muteBtn.classList.toggle('active', !muted);
@@ -367,10 +440,25 @@ export class Hud {
 
   toast(message: string, ms = 1800): void {
     if (!message) return;
-    this.toastEl.textContent = message;
-    this.toastEl.classList.add('show');
+    const now = performance.now();
+    this.toastLines = this.toastLines.filter((l) => l.until > now && l.text !== message);
+    this.toastLines.push({ text: message, until: now + ms });
+    if (this.toastLines.length > 3) this.toastLines.splice(0, this.toastLines.length - 3);
+    this.renderToast();
+  }
+
+  private renderToast(): void {
+    const now = performance.now();
+    this.toastLines = this.toastLines.filter((l) => l.until > now);
     window.clearTimeout(this.toastTimer);
-    this.toastTimer = window.setTimeout(() => this.toastEl.classList.remove('show'), ms);
+    if (this.toastLines.length === 0) {
+      this.toastEl.classList.remove('show');
+      return;
+    }
+    this.toastEl.textContent = this.toastLines.map((l) => l.text).join('\n');
+    this.toastEl.classList.add('show');
+    const next = Math.min(...this.toastLines.map((l) => l.until));
+    this.toastTimer = window.setTimeout(() => this.renderToast(), Math.max(16, next - now));
   }
 
   update(engine: SimulationEngine, state: InteractionState, history: CommandHistory): void {
@@ -385,7 +473,8 @@ export class Hud {
     this.redoBtn.title = history.canRedo ? `다시 실행: ${history.redoLabel} (Ctrl+Y)` : '다시 실행 (Ctrl+Y)';
     this.sandboxBtn.classList.toggle('active', world.sandbox);
     this.sandboxBtn.textContent = world.sandbox ? '샌드박스 켬' : '샌드박스 끔';
-    this.modeBadge.textContent = world.sandbox ? '샌드박스' : '진행 모드';
+    this.modeBadge.textContent = `${world.sandbox ? '샌드박스' : '진행 모드'} · ${MAP_PRESETS[world.preset].name}`;
+    this.modeBadge.title = `맵 프리셋: ${MAP_PRESETS[world.preset].name} (${MAP_PRESETS[world.preset].description})`;
     this.modeBadge.dataset.mode = world.sandbox ? 'sandbox' : 'progression';
     this.exportBtn.disabled = state.paste === null;
     this.bottleneckChk.checked = state.showBottlenecks;
@@ -401,8 +490,33 @@ export class Hud {
     this.updateBottlenecks(engine);
     this.updatePower(engine);
     this.updateResearch(engine);
+    this.updateGoals(engine);
     this.updateExplore(engine);
     this.updateInspector(engine, state);
+  }
+
+  /** 목표 패널: 현재 단계(미달성 목표가 남은 최저 단계)의 목표만 진행률과 함께 표시 */
+  private updateGoals(engine: SimulationEngine): void {
+    const world = engine.world;
+    const stage = currentGoalStage(world);
+    const done = world.goals.completed.length;
+    this.goalCount.textContent = `${done}/${GOALS.length}`;
+    const note =
+      stage === null
+        ? '모든 목표를 달성했습니다.'
+        : `${stage}단계 · ${GOAL_STAGE_NAMES[stage] ?? ''}${world.sandbox ? ' (샌드박스: 목표 진행 일시정지)' : ''}`;
+    if (this.goalNote.textContent !== note) this.goalNote.textContent = note;
+    for (const g of GOALS) {
+      const row = this.goalRows.get(g.id)!;
+      const visible = stage !== null && g.stage === stage;
+      row.root.hidden = !visible;
+      if (!visible) continue;
+      const completed = isGoalCompleted(world, g.id);
+      row.root.dataset.status = completed ? 'done' : 'open';
+      const p = engine.goalProgress(g);
+      row.fill.style.width = `${p.target > 0 ? (p.current / p.target) * 100 : 100}%`;
+      row.text.textContent = completed ? '달성' : `${p.current}/${p.target}`;
+    }
   }
 
   private updateExplore(engine: SimulationEngine): void {
@@ -663,7 +777,7 @@ export class Hud {
     };
     if (cfg.filter !== undefined) {
       const sel = el('select', 'cfg-input');
-      const none = el('option', undefined, b.kind === 'belt_sensor' ? '(전체)' : '(미지정)');
+      const none = el('option', undefined, b.kind === 'requester_chest' ? '(미지정)' : '(전체)');
       none.value = '';
       sel.appendChild(none);
       for (const id of ITEM_IDS) {
@@ -673,7 +787,7 @@ export class Hud {
       }
       sel.value = cfg.filter ?? '';
       sel.addEventListener('change', () => this.cb.onConfigure({ filter: sel.value === '' ? null : (sel.value as ItemId) }));
-      field(b.kind === 'belt_sensor' ? '감지 아이템' : '요청 아이템', sel);
+      field(b.kind === 'belt_sensor' ? '감지 아이템' : b.kind === 'chest_sensor' ? '집계 아이템' : '요청 아이템', sel);
     }
     if (cfg.gateOp !== undefined) {
       const sel = el('select', 'cfg-input');
@@ -747,6 +861,14 @@ export class Hud {
         rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
         rows.push(['판독', sensorReads(b) ? '1 (감지)' : '0']);
         break;
+      case 'chest_sensor': {
+        const fx = b.x + [0, 1, 0, -1][b.dir]!;
+        const fy = b.y + [-1, 0, 1, 0][b.dir]!;
+        const target = engine.getBuildingAt(fx, fy);
+        rows.push(['대상(정면)', target ? `${BUILDINGS[target.kind].name} (${fx}, ${fy})` : '없음']);
+        rows.push(['판독', `${chestSensorReading(engine.world, b)}${b.filter ? ` (${ITEMS[b.filter].name})` : ' (총량)'}`]);
+        break;
+      }
       case 'logic_gate': {
         const net = (x: number, y: number) => (engine.signals.networkAt(x, y) >= 0 ? String(engine.signalAt(x, y)) : '미연결');
         const l = (b.dir + 3) & 3;

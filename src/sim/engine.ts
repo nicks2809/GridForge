@@ -16,10 +16,10 @@ import type { PowerGrid, PowerStats } from './power';
 import { SignalSystem } from './signals';
 import { DroneSystem, droneCargo } from './drones';
 import { explorationCost, minableResourceAt, planExploration, remainingAt, stampExploration } from './deposits';
+import { evaluateGoals, goalProgress } from './goals';
+import type { GoalContext, GoalProgress } from './goals';
 import {
   BUILDINGS,
-  GATE_CONST_MAX,
-  CHEST_CAPACITY,
   MAP_HEIGHT,
   MAP_WIDTH,
   RECIPES,
@@ -27,15 +27,15 @@ import {
   RESOURCE_BY_CODE,
   WIRE_COST,
   WIRE_UNLOCKED_BY,
-  isControllable,
-  isGateOp,
-  isItemId,
+  buildingConfigOf,
   isMachineKind,
+  isValidConfig,
   isMinerKind,
   isOutputKind,
   isTransportKind,
   recipeClassOf,
 } from './registry';
+import type { GoalSpec } from './registry';
 import { buildCostOf, canAfford, pay, refund, shortageOf } from './economy';
 import {
   advanceResearch,
@@ -55,13 +55,15 @@ import type {
   BuildingEntity,
   BuildingKind,
   Direction,
+  GoalId,
   ItemId,
   ItemStacks,
+  MapPresetId,
   PlaceResult,
   RecipeId,
   ResearchId,
   ResourceType,
-  SaveSnapshotV4,
+  SaveSnapshotV5,
   WorldState,
 } from './types';
 
@@ -71,6 +73,8 @@ export interface CreateOptions {
   /** 맵 크기(기본 64×64). 게임 UI는 64 또는 128을 사용한다. */
   width?: number;
   height?: number;
+  /** 맵 프리셋(기본 'standard' = 기존 지형과 동일) */
+  preset?: MapPresetId;
 }
 
 export type ExploreResult = { ok: true; x: number; y: number; tiles: number; cost: ItemStacks } | { ok: false; reason: string };
@@ -97,6 +101,10 @@ export class SimulationEngine {
   readonly drones: DroneSystem;
   /** 직전 step에서 완료된 연구(UI 알림용 파생 값, 세이브 미포함) */
   lastCompletedResearch: ResearchId | null = null;
+  /** 직전 step에서 달성한 목표(UI 알림용 파생 값, 세이브 미포함) */
+  lastCompletedGoals: readonly GoalId[] = [];
+  /** 목표 평가용 재사용 컨텍스트(틱당 할당 방지) */
+  private readonly goalCtx: GoalContext = { powerSupply: 0, powerDemand: 0 };
   /** 틱 루프용 종류별 파생 건물 목록(id 오름차순 유지, 배치·철거 시 재구성) */
   private transports: BuildingEntity[] = [];
   private producers: BuildingEntity[] = [];
@@ -112,7 +120,9 @@ export class SimulationEngine {
   }
 
   static create(seed: number, options: CreateOptions = {}): SimulationEngine {
-    return new SimulationEngine(createWorld(seed, options.width ?? MAP_WIDTH, options.height ?? MAP_HEIGHT, options.sandbox ?? true));
+    return new SimulationEngine(
+      createWorld(seed, options.width ?? MAP_WIDTH, options.height ?? MAP_HEIGHT, options.sandbox ?? true, options.preset ?? 'standard'),
+    );
   }
 
   /** 스냅샷 객체로부터 복원(v1/v2는 자동 마이그레이션). 손상 데이터는 오류 메시지를 반환한다. */
@@ -179,6 +189,10 @@ export class SimulationEngine {
     }
     this.drones.step((b) => this.power.satisfactionOf(b));
     this.lastCompletedResearch = advanceResearch(w);
+    const ps = this.power.stats;
+    this.goalCtx.powerSupply = ps.supply;
+    this.goalCtx.powerDemand = ps.demand;
+    this.lastCompletedGoals = evaluateGoals(w, this.goalCtx);
     w.tick += 1;
   }
 
@@ -367,8 +381,13 @@ export class SimulationEngine {
     return this.world.sandbox || this.world.research.completed.includes(WIRE_UNLOCKED_BY);
   }
 
+  /** 신호선 잠금 사유(해금 연구 이름) */
+  wireLockReason(): string {
+    return `연구 필요: ${RESEARCH[WIRE_UNLOCKED_BY].name}`;
+  }
+
   canPlaceWire(x: number, y: number): PlaceResult {
-    if (!this.isWireUnlocked()) return { ok: false, reason: `연구 필요: ${RESEARCH[WIRE_UNLOCKED_BY].name}` };
+    if (!this.isWireUnlocked()) return { ok: false, reason: this.wireLockReason() };
     if (!this.isInBounds(x, y)) return { ok: false, reason: '맵 범위를 벗어났습니다.' };
     if (this.hasWire(x, y)) return { ok: false, reason: '이미 신호선이 있습니다.' };
     const shortage = shortageOf(this.world, WIRE_COST);
@@ -402,12 +421,7 @@ export class SimulationEngine {
 
   /** 건물 설정의 현재값(설정 가능한 항목만) */
   configOf(b: BuildingEntity): BuildingConfig {
-    const c: BuildingConfig = {};
-    if (b.kind === 'belt_sensor' || b.kind === 'requester_chest') c.filter = b.filter;
-    if (b.kind === 'logic_gate' || b.kind === 'requester_chest') c.amount = b.amount;
-    if (b.kind === 'logic_gate') c.gateOp = b.gateOp;
-    if (isControllable(b.kind)) c.control = b.control;
-    return c;
+    return buildingConfigOf(b);
   }
 
   /**
@@ -416,19 +430,7 @@ export class SimulationEngine {
    */
   configure(x: number, y: number, patch: BuildingConfig): boolean {
     const b = this.getBuildingAt(x, y);
-    if (!b) return false;
-    if (patch.filter !== undefined) {
-      if (b.kind !== 'belt_sensor' && b.kind !== 'requester_chest') return false;
-      if (patch.filter !== null && !isItemId(patch.filter)) return false;
-    }
-    if (patch.amount !== undefined) {
-      const max = b.kind === 'requester_chest' ? CHEST_CAPACITY : b.kind === 'logic_gate' ? GATE_CONST_MAX : -1;
-      if (max < 0 || !Number.isInteger(patch.amount) || patch.amount < 0 || patch.amount > max) return false;
-    }
-    if (patch.gateOp !== undefined && (b.kind !== 'logic_gate' || !isGateOp(patch.gateOp))) return false;
-    if (patch.control !== undefined) {
-      if (!isControllable(b.kind) || (patch.control !== 0 && patch.control !== 1 && patch.control !== 2)) return false;
-    }
+    if (!b || !isValidConfig(b.kind, patch)) return false;
     if (patch.filter !== undefined) b.filter = patch.filter;
     if (patch.amount !== undefined) b.amount = patch.amount;
     if (patch.gateOp !== undefined) b.gateOp = patch.gateOp;
@@ -509,6 +511,18 @@ export class SimulationEngine {
     cancelResearch(this.world.research);
   }
 
+  // ---- 목표·프리셋 ----
+
+  get preset(): MapPresetId {
+    return this.world.preset;
+  }
+
+  /** 목표 진행도(직전 전력 정산 기준) */
+  goalProgress(goal: GoalSpec): GoalProgress {
+    const ps = this.power.stats;
+    return goalProgress(this.world, goal, { powerSupply: ps.supply, powerDemand: ps.demand });
+  }
+
   // ---- 병목 분석 ----
 
   /** 설비 대기 사유(즉시 판정) */
@@ -521,7 +535,7 @@ export class SimulationEngine {
     return bottleneckStatus(this.world, b, this.power.satisfactionOf(b));
   }
 
-  serialize(): SaveSnapshotV4 {
+  serialize(): SaveSnapshotV5 {
     return serializeWorld(this.world);
   }
 }
