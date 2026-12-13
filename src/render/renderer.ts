@@ -18,6 +18,9 @@ import { DX, DY } from '../sim/types';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
 import type { InteractionState, Tool } from '../input/controller';
+import type { GraphicsMode } from '../settings';
+import { ROTATE_BODY_KINDS, mipIndexForPixels } from './assets';
+import type { SpriteAtlas, SpriteRect } from './assets';
 import type { Camera } from './camera';
 
 const COLORS = {
@@ -68,6 +71,7 @@ const COLORS = {
   ghostBad: 'rgba(240,70,70,0.4)',
   remove: 'rgba(240,70,70,0.55)',
   idle: 'rgba(0,0,0,0.25)',
+  idleSprite: 'rgba(0,0,0,0.16)',
   blueprint: '#6ec6ff',
   selectFill: 'rgba(110,198,255,0.12)',
   badgeBlocked: '#ff5d5d',
@@ -185,10 +189,21 @@ export class Renderer {
   private readonly dockedByPort = new Map<number, number>();
   /** 저배율 일괄 렌더링용 종류별 버킷(할당 방지) */
   private readonly simpleBuckets = createSimpleBuckets();
+  /** 프레임 단위 스프라이트 렌더 상태(할당 방지 스크래치) */
+  private useSprites = false;
+  private mip: 0 | 1 | 2 = 2;
+  private lastScale = 28;
+  private tfA = 1;
+  private tfE = 0;
+  private tfF = 0;
+  private anchorX = 0;
+  private anchorY = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
     private readonly camera: Camera,
+    private readonly atlas: SpriteAtlas | null = null,
+    private graphicsMode: GraphicsMode = 'sprite',
   ) {
     const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) throw new Error('Canvas2D context unavailable');
@@ -196,6 +211,14 @@ export class Renderer {
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(canvas);
     this.resize();
+  }
+
+  setGraphicsMode(mode: GraphicsMode): void {
+    this.graphicsMode = mode;
+  }
+
+  getGraphicsMode(): GraphicsMode {
+    return this.graphicsMode;
   }
 
   resize(): void {
@@ -229,7 +252,16 @@ export class Renderer {
     // 월드 좌표계(1 단위 = 1 타일)
     const ox = this.cssW / 2 - cam.x * s;
     const oy = this.cssH / 2 - cam.y * s;
-    ctx.setTransform(dpr * s, 0, 0, dpr * s, dpr * ox, dpr * oy);
+    const tfA = dpr * s;
+    const tfE = dpr * ox;
+    const tfF = dpr * oy;
+    this.tfA = tfA;
+    this.tfE = tfE;
+    this.tfF = tfF;
+    this.lastScale = s;
+    this.useSprites = this.graphicsMode === 'sprite' && this.atlas !== null && this.atlas.ready;
+    this.mip = mipIndexForPixels(tfA);
+    ctx.setTransform(tfA, 0, 0, tfA, tfE, tfF);
 
     const x0 = Math.max(0, Math.floor(cam.x - this.cssW / 2 / s) - 1);
     const y0 = Math.max(0, Math.floor(cam.y - this.cssH / 2 / s) - 1);
@@ -238,20 +270,24 @@ export class Renderer {
     const px = 1 / s; // 1 CSS 픽셀(월드 단위)
 
     // 지면
-    ctx.fillStyle = COLORS.ground;
+    const sprites = this.useSprites;
+    const detail = s >= LOD_SCALE;
+    const groundPat = sprites && detail ? this.atlas!.groundPattern : null;
+    ctx.fillStyle = groundPat ?? COLORS.ground;
     ctx.fillRect(0, 0, world.width, world.height);
 
-    // 자원 타일: 자원 종류별 일괄 경로(바탕 → 자갈 → 고갈 음영), 저배율에서는 자갈 생략
-    const detail = s >= LOD_SCALE;
+    // 자원 타일: 자원 종류별 일괄 경로(스프라이트 패턴 또는 바탕→자갈, 저배율에서는 단색 일괄)
+    const resPats = sprites && detail ? this.atlas!.resourcePatterns : null;
     for (let code = 1; code < RESOURCE_COLORS.length; code++) {
       const pal = RESOURCE_COLORS[code]!;
-      ctx.fillStyle = pal[0];
+      const pat = resPats ? (resPats[code] ?? null) : null;
+      ctx.fillStyle = pat ?? pal[0];
       ctx.beginPath();
       for (let y = y0; y <= y1; y++) {
         for (let x = x0; x <= x1; x++) if (world.resources[y * world.width + x] === code) ctx.rect(x, y, 1, 1);
       }
       ctx.fill();
-      if (!detail) continue;
+      if (!detail || pat !== null) continue;
       ctx.fillStyle = pal[1];
       ctx.beginPath();
       for (let y = y0; y <= y1; y++) {
@@ -271,7 +307,6 @@ export class Renderer {
       }
       ctx.fill();
     }
-    ctx.fillStyle = COLORS.depleted;
     ctx.beginPath();
     for (let y = y0; y <= y1; y++) {
       for (let x = x0; x <= x1; x++) {
@@ -279,7 +314,12 @@ export class Renderer {
         if (world.resources[idx] !== 0 && world.mined[idx]! >= world.depositCap[idx]!) ctx.rect(x, y, 1, 1);
       }
     }
+    ctx.fillStyle = COLORS.depleted;
     ctx.fill();
+    if (sprites && detail && this.atlas!.depletedPattern) {
+      ctx.fillStyle = this.atlas!.depletedPattern;
+      ctx.fill();
+    }
 
     // 격자
     if (s >= 12) {
@@ -389,17 +429,18 @@ export class Renderer {
       this.drawItem(b.item, cx, cy, 0.2, px);
     }
 
-    // 전선(전신주 상단 연결)
+    // 전선(전신주 상단 연결 — 스프라이트 모드는 중앙 크로스암 0.5, 클래식 T형은 0.3)
     const wires = engine.power.wires;
     if (wires.length > 0) {
+      const wireY = sprites && detail ? 0.5 : 0.3;
       ctx.strokeStyle = COLORS.wire;
       ctx.lineWidth = Math.max(px * 1.2, 0.04);
       ctx.beginPath();
       for (let i = 0; i + 1 < wires.length; i += 2) {
         const a = wires[i]!;
         const c = wires[i + 1]!;
-        ctx.moveTo(a.x + 0.5, a.y + 0.3);
-        ctx.lineTo(c.x + 0.5, c.y + 0.3);
+        ctx.moveTo(a.x + 0.5, a.y + wireY);
+        ctx.lineTo(c.x + 0.5, c.y + wireY);
       }
       ctx.stroke();
     }
@@ -521,19 +562,29 @@ export class Renderer {
       ctx.font = this.labelFont;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('HUB', ox + (hub.x + 1) * s, oy + (hub.y + 1) * s);
+      const hx = ox + (hub.x + 1) * s;
+      const hy = oy + (hub.y + 1) * s;
+      if (sprites) {
+        ctx.strokeStyle = 'rgba(0,0,0,0.75)';
+        ctx.lineWidth = 3;
+        ctx.strokeText('HUB', hx, hy);
+      }
+      ctx.fillText('HUB', hx, hy);
     }
   }
 
   private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number, bottlenecks: boolean): void {
     // 벨트·벨트 센서 바탕은 drawBeltsBatch가 이미 그렸다
-    if (b.kind === 'belt_sensor') this.drawSensorRing(b.x, b.y);
-    else if (b.kind !== 'belt') this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
+    if (b.kind === 'belt_sensor') {
+      if (!this.useSprites) this.drawSensorRing(b.x, b.y);
+    } else if (b.kind !== 'belt') {
+      this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
+    }
     const ctx = this.ctx;
     if (isOutputKind(b.kind)) {
       this.drawArrow(b.x, b.y, b.dir, px);
       if (!b.active && b.kind !== 'chest' && b.kind !== 'requester_chest') {
-        ctx.fillStyle = COLORS.idle;
+        ctx.fillStyle = this.useSprites ? COLORS.idleSprite : COLORS.idle;
         ctx.fillRect(b.x + 0.08, b.y + 0.08, 0.84, 0.84);
       }
     }
@@ -544,9 +595,20 @@ export class Renderer {
       case 'logic_gate':
         this.drawLamp(b.x + 0.5 + DX[b.dir]! * 0.28, b.y + 0.5 + DY[b.dir]! * 0.28, b.signal > 0);
         break;
-      case 'chest_sensor':
-        this.drawLamp(b.x + 0.5, b.y + 0.5, chestSensorReading(engine.world, b) > 0);
+      case 'chest_sensor': {
+        let lx = b.x + 0.5;
+        let ly = b.y + 0.5;
+        if (this.useSprites) {
+          const rect = this.atlas!.buildingRect('chest_sensor', b.dir, this.mip);
+          if (rect) {
+            this.computeAnchor(b.x, b.y, b.dir, rect, true);
+            lx = this.anchorX;
+            ly = this.anchorY;
+          }
+        }
+        this.drawLamp(lx, ly, chestSensorReading(engine.world, b) > 0);
         break;
+      }
       case 'drone_port': {
         // 대기 드론 수(패드 위 점)
         const docked = this.dockedByPort.get(b.id) ?? 0;
@@ -591,32 +653,43 @@ export class Renderer {
     px: number,
   ): void {
     const ctx = this.ctx;
-    ctx.fillStyle = COLORS.beltBase;
-    ctx.beginPath();
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      if (beltVisible(b, x0, y0, x1, y1)) ctx.rect(b.x + 0.06, b.y + 0.06, 0.88, 0.88);
-    }
-    ctx.fill();
-    ctx.fillStyle = COLORS.beltEdge;
-    ctx.beginPath();
-    for (let i = 0; i < list.length; i++) {
-      const b = list[i]!;
-      if (!beltVisible(b, x0, y0, x1, y1)) continue;
-      if ((b.dir & 1) === 0) {
-        ctx.rect(b.x + 0.06, b.y, 0.08, 1);
-        ctx.rect(b.x + 0.86, b.y, 0.08, 1);
-      } else {
-        ctx.rect(b.x, b.y + 0.06, 1, 0.08);
-        ctx.rect(b.x, b.y + 0.86, 1, 0.08);
+    if (this.useSprites) {
+      const atlas = this.atlas!;
+      const mip = this.mip;
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (!beltVisible(b, x0, y0, x1, y1)) continue;
+        const r = atlas.buildingRect(b.kind, b.dir, mip);
+        if (r) ctx.drawImage(r.canvas, r.sx, r.sy, r.sw, r.sh, b.x, b.y, 1, 1);
       }
+    } else {
+      ctx.fillStyle = COLORS.beltBase;
+      ctx.beginPath();
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (beltVisible(b, x0, y0, x1, y1)) ctx.rect(b.x + 0.06, b.y + 0.06, 0.88, 0.88);
+      }
+      ctx.fill();
+      ctx.fillStyle = COLORS.beltEdge;
+      ctx.beginPath();
+      for (let i = 0; i < list.length; i++) {
+        const b = list[i]!;
+        if (!beltVisible(b, x0, y0, x1, y1)) continue;
+        if ((b.dir & 1) === 0) {
+          ctx.rect(b.x + 0.06, b.y, 0.08, 1);
+          ctx.rect(b.x + 0.86, b.y, 0.08, 1);
+        } else {
+          ctx.rect(b.x, b.y + 0.06, 1, 0.08);
+          ctx.rect(b.x, b.y + 0.86, 1, 0.08);
+        }
+      }
+      ctx.fill();
     }
-    ctx.fill();
     // 쉐브론: 로컬 좌표(진행 방향 = -y)를 방향별 회전 후 경로에 추가
     const phase = (t * BELT_SPEED) % 0.5;
     ctx.strokeStyle = COLORS.beltChevron;
     ctx.lineWidth = Math.max(px * 1.5, 0.06);
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = this.useSprites ? 0.48 : 0.55;
     ctx.beginPath();
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
@@ -735,6 +808,31 @@ export class Renderer {
 
   private drawDrone(x: number, y: number, low: boolean, cargo: ItemId | null, t: number, px: number): void {
     const ctx = this.ctx;
+    if (this.useSprites) {
+      const atlas = this.atlas!;
+      const body = atlas.overlayRect('drone', this.mip);
+      const rotor = atlas.overlayRect('rotor', this.mip);
+      if (body && rotor) {
+        const hr = 0.36;
+        ctx.drawImage(body.canvas, body.sx, body.sy, body.sw, body.sh, x - hr, y - hr, hr * 2, hr * 2);
+        const arm = 0.211;
+        const rr = 0.098;
+        const spin = t * 1.9;
+        this.drawRotatedOverlay(rotor, x - arm, y - arm, rr, spin);
+        this.drawRotatedOverlay(rotor, x + arm, y - arm, rr, -spin + 0.7);
+        this.drawRotatedOverlay(rotor, x + arm, y + arm, rr, spin + 1.4);
+        this.drawRotatedOverlay(rotor, x - arm, y + arm, rr, -spin + 2.1);
+        if (low) {
+          ctx.strokeStyle = COLORS.droneLow;
+          ctx.lineWidth = Math.max(px * 1.8, 0.05);
+          ctx.beginPath();
+          ctx.arc(x, y, 0.2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (cargo) this.drawItem(cargo, x, y + 0.22, 0.1, px);
+        return;
+      }
+    }
     const spin = t * 1.3;
     ctx.fillStyle = COLORS.rotor;
     for (let k = 0; k < 4; k++) {
@@ -751,6 +849,42 @@ export class Renderer {
     ctx.fill();
     ctx.stroke();
     if (cargo) this.drawItem(cargo, x, y + 0.2, 0.09, px);
+  }
+
+  /** 북향 기준 앵커 좌표를 방향(dir)에 맞게 회전해 스크래치 필드에 저장(할당 없음) */
+  private computeAnchor(x: number, y: number, dir: Direction, rect: SpriteRect, rotateBody: boolean): void {
+    if (!rotateBody || dir === 0) {
+      this.anchorX = x + rect.anchorX;
+      this.anchorY = y + rect.anchorY;
+      return;
+    }
+    const lx = rect.anchorX - 0.5;
+    const ly = rect.anchorY - 0.5;
+    if (dir === 1) {
+      this.anchorX = x + 0.5 - ly;
+      this.anchorY = y + 0.5 + lx;
+    } else if (dir === 2) {
+      this.anchorX = x + 0.5 - lx;
+      this.anchorY = y + 0.5 - ly;
+    } else {
+      this.anchorX = x + 0.5 + ly;
+      this.anchorY = y + 0.5 - lx;
+    }
+  }
+
+  /** 회전 가동 오버레이(드릴·기어·로터): save/restore 없이 setTransform 직접 설정으로 핫루프 비용 최소화 */
+  private drawRotatedOverlay(rect: SpriteRect, cx: number, cy: number, radius: number, angle: number): void {
+    const ctx = this.ctx;
+    const a = this.tfA;
+    if (angle === 0) {
+      ctx.drawImage(rect.canvas, rect.sx, rect.sy, rect.sw, rect.sh, cx - radius, cy - radius, radius * 2, radius * 2);
+      return;
+    }
+    const c = Math.cos(angle) * a;
+    const sn = Math.sin(angle) * a;
+    ctx.setTransform(c, sn, -sn, c, a * cx + this.tfE, a * cy + this.tfF);
+    ctx.drawImage(rect.canvas, rect.sx, rect.sy, rect.sw, rect.sh, -radius, -radius, radius * 2, radius * 2);
+    ctx.setTransform(a, 0, 0, a, this.tfE, this.tfF);
   }
 
   /** 배지(좌상단 원): 출력 막힘 빨강 · 입력 부족 노랑 · 전력/연료 없음 보라 · 신호 정지 청록 · 기타 회색 */
@@ -796,6 +930,54 @@ export class Renderer {
   /** 건물 형태(실제 건물 및 배치 고스트 공용) */
   private drawShape(kind: BuildingKind, x: number, y: number, dir: Direction, t: number, active: boolean, px: number): void {
     const ctx = this.ctx;
+    if (this.useSprites) {
+      const atlas = this.atlas!;
+      const rect = atlas.buildingRect(kind, dir, this.mip);
+      if (rect) {
+        const spec = BUILDINGS[kind];
+        ctx.drawImage(rect.canvas, rect.sx, rect.sy, rect.sw, rect.sh, x, y, spec.width, spec.height);
+        // 고스트·붙여넣기용 벨트 쉐브론
+        if (kind === 'belt' || kind === 'belt_sensor') {
+          const prevAlpha = ctx.globalAlpha;
+          ctx.strokeStyle = COLORS.beltChevron;
+          ctx.lineWidth = Math.max(px * 1.5, 0.06);
+          ctx.globalAlpha = prevAlpha * 0.5;
+          ctx.beginPath();
+          this.chevronPoint(x + 0.5, y + 0.5, dir, -0.2, 0.1, true);
+          this.chevronPoint(x + 0.5, y + 0.5, dir, 0, -0.06, false);
+          this.chevronPoint(x + 0.5, y + 0.5, dir, 0.2, 0.1, false);
+          ctx.stroke();
+          ctx.globalAlpha = prevAlpha;
+          return;
+        }
+        // 가동·회전·발광 오버레이(레이어 분리)
+        const rotBody = ROTATE_BODY_KINDS.has(kind);
+        if (kind === 'miner' || kind === 'electric_miner') {
+          const ov = atlas.overlayRect(kind === 'miner' ? 'drill_burner' : 'drill_electric', this.mip);
+          if (ov) {
+            this.computeAnchor(x, y, dir, rect, rotBody);
+            this.drawRotatedOverlay(ov, this.anchorX, this.anchorY, rect.anchorR, active ? t * (kind === 'miner' ? 0.35 : 0.7) : 0);
+          }
+        } else if (kind === 'assembler' || kind === 'electric_assembler') {
+          const ov = atlas.overlayRect(kind === 'assembler' ? 'gear_assembler' : 'gear_electric', this.mip);
+          if (ov) {
+            this.computeAnchor(x, y, dir, rect, rotBody);
+            this.drawRotatedOverlay(ov, this.anchorX, this.anchorY, rect.anchorR, active ? t * (kind === 'assembler' ? 0.12 : 0.18) : 0);
+          }
+        } else if (active && (kind === 'furnace' || kind === 'generator')) {
+          const ov = atlas.overlayRect(kind === 'furnace' ? 'glow_furnace' : 'glow_generator', this.mip);
+          if (ov) {
+            this.computeAnchor(x, y, dir, rect, rotBody);
+            const r = rect.anchorR * 1.2;
+            const prevAlpha = ctx.globalAlpha;
+            ctx.globalAlpha = prevAlpha * (0.72 + 0.28 * Math.sin(t * (kind === 'furnace' ? 0.6 : 0.5)));
+            ctx.drawImage(ov.canvas, ov.sx, ov.sy, ov.sw, ov.sh, this.anchorX - r, this.anchorY - r, r * 2, r * 2);
+            ctx.globalAlpha = prevAlpha;
+          }
+        }
+        return;
+      }
+    }
     switch (kind) {
       case 'belt': {
         ctx.fillStyle = COLORS.beltBase;
@@ -1121,6 +1303,14 @@ export class Renderer {
 
   private drawItem(item: ItemId, cx: number, cy: number, r: number, px: number): void {
     const ctx = this.ctx;
+    if (this.useSprites && this.lastScale >= 10) {
+      const rect = this.atlas!.itemRect(item, this.mip);
+      if (rect) {
+        const hr = r * 1.32;
+        ctx.drawImage(rect.canvas, rect.sx, rect.sy, rect.sw, rect.sh, cx - hr, cy - hr, hr * 2, hr * 2);
+        return;
+      }
+    }
     const spec = ITEMS[item];
     ctx.fillStyle = spec.color;
     ctx.strokeStyle = 'rgba(0,0,0,0.6)';

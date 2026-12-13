@@ -5,9 +5,13 @@ import { parseBlueprint, serializeBlueprint } from './sim/blueprint';
 import { BUILDINGS, GOAL_BY_ID, ITEMS, MAP_PRESETS, RECIPES, RESEARCH, TICK_MS } from './sim/registry';
 import type { BuildingConfig, GoalId, MapPresetId, ResearchId, ResourceType } from './sim/types';
 import { Camera } from './render/camera';
+import { SpriteAtlas } from './render/assets';
+import type { AtlasStatus } from './render/assets';
 import { Renderer } from './render/renderer';
 import { Minimap } from './render/minimap';
 import { SoundFx } from './audio/sound';
+import { loadSettings, saveSettings } from './settings';
+import type { GraphicsMode } from './settings';
 import { InputController, createInteractionState } from './input/controller';
 import type { InteractionState } from './input/controller';
 import { Hud, SPEEDS } from './ui/hud';
@@ -33,11 +37,13 @@ class App {
   private engine: SimulationEngine;
   private history: CommandHistory;
   private readonly camera: Camera;
+  private readonly atlas = new SpriteAtlas();
   private readonly renderer: Renderer;
   private readonly controller: InputController;
   private readonly hud: Hud;
   private readonly minimap: Minimap;
   private readonly sound = new SoundFx();
+  private graphicsMode: GraphicsMode = loadSettings().graphics;
   private readonly state: InteractionState = createInteractionState();
   private rafId = 0;
   private lastFrame = 0;
@@ -59,7 +65,7 @@ class App {
     this.history = new CommandHistory(this.engine);
     this.camera = new Camera(this.engine.world.width, this.engine.world.height);
     this.centerOnHub();
-    this.renderer = new Renderer(canvas, this.camera);
+    this.renderer = new Renderer(canvas, this.camera, this.atlas, this.graphicsMode);
 
     this.controller = new InputController(
       canvas,
@@ -74,6 +80,7 @@ class App {
         onSpeedStep: (d) => this.stepSpeed(d),
         onSound: (cue) => this.sound.play(cue),
         onToggleMute: () => this.toggleMute(),
+        onToggleGraphics: () => this.toggleGraphics(),
       },
     );
 
@@ -99,6 +106,7 @@ class App {
       onConfigure: (patch) => this.configureSelected(patch),
       onExplore: (res) => this.explore(res),
       onToggleMute: () => this.toggleMute(),
+      onToggleGraphics: () => this.toggleGraphics(),
       onRotateSelected: () => {
         const sel = this.selected();
         if (sel) this.history.rotate(sel.x, sel.y);
@@ -133,6 +141,8 @@ class App {
     this.hud.setMapSize(this.engine.world.width);
     this.hud.setPreset(this.engine.preset);
     this.hud.setMuted(this.sound.muted);
+    this.syncGraphicsUi();
+    void this.loadAssets();
     if (loaded.message) this.hud.toast(loaded.message, 3200);
     const minimapCanvas = document.getElementById('minimap') as HTMLCanvasElement | null;
     if (!minimapCanvas) throw new Error('#minimap canvas not found');
@@ -242,6 +252,38 @@ class App {
     this.hud.setMuted(this.sound.muted);
     if (!this.sound.muted) this.sound.play('toggle');
     this.hud.toast(this.sound.muted ? '효과음 끔' : '효과음 켬');
+  }
+
+  private async loadAssets(): Promise<void> {
+    const ok = await this.atlas.load(import.meta.env.BASE_URL);
+    if (ok) {
+      this.hud.setHudIconSheet(this.atlas.hudSheetUrl);
+      this.syncGraphicsUi();
+      this.markDirty();
+    } else {
+      this.syncGraphicsUi();
+      if (this.graphicsMode === 'sprite') {
+        this.hud.toast('스프라이트 에셋 로드 실패 — 클래식 벡터 모드로 표시합니다.', 3200);
+      }
+    }
+  }
+
+  private syncGraphicsUi(): void {
+    this.hud.setGraphicsMode(this.graphicsMode, this.atlas.status);
+  }
+
+  private toggleGraphics(): void {
+    this.graphicsMode = this.graphicsMode === 'sprite' ? 'classic' : 'sprite';
+    saveSettings({ graphics: this.graphicsMode });
+    this.renderer.setGraphicsMode(this.graphicsMode);
+    this.syncGraphicsUi();
+    this.sound.play('toggle');
+    if (this.graphicsMode === 'sprite' && this.atlas.status === 'failed') {
+      this.hud.toast('스프라이트 에셋을 사용할 수 없어 클래식 벡터로 폴백합니다.', 2400);
+    } else {
+      this.hud.toast(this.graphicsMode === 'sprite' ? '그래픽 모드: 스프라이트' : '그래픽 모드: 클래식 벡터');
+    }
+    this.markDirty();
   }
 
   private setResearch(id: ResearchId | null): void {
@@ -377,6 +419,8 @@ class App {
     goals: number;
     audio: string;
     muted: boolean;
+    graphics: GraphicsMode;
+    assets: AtlasStatus;
   } {
     const w = this.engine.world;
     return {
@@ -393,6 +437,8 @@ class App {
       goals: w.goals.completed.length,
       audio: this.sound.state,
       muted: this.sound.muted,
+      graphics: this.graphicsMode,
+      assets: this.atlas.status,
     };
   }
 
@@ -413,6 +459,7 @@ class App {
     this.controller.dispose();
     this.hud.dispose();
     this.renderer.dispose();
+    this.atlas.dispose();
     this.minimap.dispose();
     this.sound.dispose();
   }

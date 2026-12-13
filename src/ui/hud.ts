@@ -43,6 +43,9 @@ import type {
 } from '../sim/types';
 import { TOOL_ORDER, toolBuildingKind, toolKeyLabel, toolMatches } from '../input/controller';
 import type { InteractionState, ToolId } from '../input/controller';
+import { hudIconSlot } from '../render/assets';
+import type { AtlasStatus, BadgeFrameName, HudIconId } from '../render/assets';
+import type { GraphicsMode } from '../settings';
 
 export const SPEEDS: readonly number[] = [1, 2, 4];
 /** 새 맵 크기 선택지 */
@@ -117,6 +120,36 @@ const TOOL_TITLES: Record<ToolId, string> = {
   blueprint: '드래그로 영역을 선택해 복사합니다. 이후 클릭으로 붙여넣기, R 회전, Esc/우클릭 취소.',
   remove: '드래그로 연속 철거(우클릭도 가능). 빈 칸의 신호선도 철거합니다. 진행 모드에서는 건설 비용을 환불합니다.',
 };
+const TOOL_ICONS: Readonly<Record<ToolId, HudIconId>> = {
+  belt: 'belt',
+  splitter: 'splitter',
+  tunnel: 'tunnel_in',
+  chest: 'chest',
+  miner: 'miner',
+  furnace: 'furnace',
+  assembler: 'assembler',
+  electric_miner: 'electric_miner',
+  electric_assembler: 'electric_assembler',
+  generator: 'generator',
+  pole: 'pole',
+  wire: 'icon_wire',
+  belt_sensor: 'belt_sensor',
+  logic_gate: 'logic_gate',
+  chest_sensor: 'chest_sensor',
+  drone_port: 'drone_port',
+  provider_chest: 'provider_chest',
+  requester_chest: 'requester_chest',
+  blueprint: 'icon_blueprint',
+  remove: 'icon_remove',
+};
+const RESEARCH_ICONS: Readonly<Record<ResearchId, HudIconId>> = {
+  logistics: 'splitter',
+  electronics: 'circuit',
+  electricity: 'generator',
+  automation: 'electric_assembler',
+  circuit_network: 'logic_gate',
+  robotics: 'drone_port',
+};
 const RESEARCH_STATUS_LABELS: Record<ResearchStatus, string> = {
   done: '완료',
   active: '진행 중',
@@ -139,6 +172,7 @@ export interface HudCallbacks {
   onConfigure(patch: BuildingConfig): boolean;
   onExplore(resource: ResourceType): void;
   onToggleMute(): void;
+  onToggleGraphics(): void;
   onRotateSelected(): void;
   onRemoveSelected(): void;
   onUndo(): void;
@@ -154,6 +188,21 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function makeItemDot(id: ItemId): HTMLSpanElement {
+  const dot = el('span', 'dot');
+  dot.style.setProperty('--dot', ITEMS[id].color);
+  dot.style.setProperty('--ic-pos', hudIconSlot(id).posCss);
+  dot.dataset.icon = id;
+  return dot;
+}
+
+function makeUiIcon(kindClass: string, icon: HudIconId): HTMLSpanElement {
+  const node = el('span', `ui-icon ${kindClass}`);
+  node.style.setProperty('--ic-pos', hudIconSlot(icon).posCss);
+  node.dataset.icon = icon;
   return node;
 }
 
@@ -210,6 +259,8 @@ export class Hud {
   private readonly statCells = new Map<ItemId, { stock: HTMLElement; total: HTMLElement; rate: HTMLElement }>();
   private readonly inspector = must<HTMLElement>('inspector');
   private readonly inspTitle = must<HTMLElement>('insp-title');
+  private readonly inspIcon = el('span', 'ui-icon insp-icon');
+  private readonly inspTitleText = el('span');
   private readonly inspBody = must<HTMLElement>('insp-body');
   private readonly inspRecipes = must<HTMLElement>('insp-recipes');
   private readonly toastEl = must<HTMLElement>('toast');
@@ -230,6 +281,7 @@ export class Hud {
   private readonly goalCount = must<HTMLElement>('goal-count');
   private readonly goalNote = must<HTMLElement>('goal-note');
   private readonly muteBtn = must<HTMLButtonElement>('btn-mute');
+  private readonly graphicsBtn = must<HTMLButtonElement>('btn-graphics');
   private readonly inspConfig = must<HTMLElement>('insp-config');
   private readonly exploreRows = new Map<ResourceType, { btn: HTMLButtonElement; left: HTMLElement }>();
   private configKey = '';
@@ -298,7 +350,10 @@ export class Hud {
       root.dataset.stage = String(g.stage);
       root.title = g.description;
       const head = el('div', 'goal-head');
-      head.append(el('span', 'gname', g.name), el('span', 'gdesc', g.description));
+      const gname = el('span', 'gname');
+      const badgeId = `badge_stage${Math.max(1, Math.min(5, g.stage))}` as BadgeFrameName;
+      gname.append(makeUiIcon('goal-badge', badgeId), document.createTextNode(g.name));
+      head.append(gname, el('span', 'gdesc', g.description));
       const line = el('div', 'goal-bar');
       const track = el('div', 'rtrack');
       const fill = el('div', 'rfill');
@@ -310,13 +365,14 @@ export class Hud {
       this.goalRows.set(g.id, { root, fill, text });
     }
     this.on(this.muteBtn, 'click', () => cb.onToggleMute());
+    this.on(this.graphicsBtn, 'click', () => cb.onToggleGraphics());
+    this.inspTitle.textContent = '';
+    this.inspTitle.append(this.inspIcon, this.inspTitleText);
     const explore = must<HTMLElement>('explore-list');
     for (const res of EXPLORE_RESOURCES) {
       const row = el('div', 'explore-row');
       const name = el('span', 'explore-name');
-      const dot = el('span', 'dot');
-      dot.style.background = ITEMS[res].color;
-      name.append(dot, document.createTextNode(ITEMS[res].name));
+      name.append(makeItemDot(res), document.createTextNode(ITEMS[res].name));
       const left = el('span', 'mono small muted', '-');
       const btn = el('button', 'btn small', '탐사');
       this.on(btn, 'click', () => cb.onExplore(res));
@@ -337,7 +393,10 @@ export class Hud {
     TOOL_ORDER.forEach((tool) => {
       const b = el('button', 'tool');
       const sw = el('span', 'swatch');
-      sw.style.background = TOOL_SWATCH[tool];
+      const iconId = TOOL_ICONS[tool];
+      sw.style.setProperty('--swatch', TOOL_SWATCH[tool]);
+      sw.style.setProperty('--ic-pos', hudIconSlot(iconId).posCss);
+      sw.dataset.icon = iconId;
       b.append(el('kbd', undefined, toolKeyLabel(tool)), sw, el('span', 'label', TOOL_LABELS[tool]), el('span', 'lock', '🔒'));
       b.title = TOOL_TITLES[tool];
       this.on(b, 'click', () => cb.onTool(tool));
@@ -352,9 +411,7 @@ export class Hud {
     for (const id of ITEM_IDS) {
       const row = el('tr');
       const name = el('td');
-      const dot = el('span', 'dot');
-      dot.style.background = ITEMS[id].color;
-      name.append(dot, document.createTextNode(ITEMS[id].name));
+      name.append(makeItemDot(id), document.createTextNode(ITEMS[id].name));
       const stock = el('td', 'num', '0');
       const total = el('td', 'num muted', '0');
       const rate = el('td', 'num', '0');
@@ -377,7 +434,9 @@ export class Hud {
       const root = el('div', 'research-item');
       const header = el('div', 'research-head');
       const status = el('span', 'rstatus');
-      header.append(el('span', 'rname', spec.name), status);
+      const rname = el('span', 'rname');
+      rname.append(makeUiIcon('research-icon', RESEARCH_ICONS[id]), document.createTextNode(spec.name));
+      header.append(rname, status);
       const desc = el('div', 'rdesc', spec.description + (spec.requires.length ? ` (선행: ${spec.requires.map((r) => RESEARCH[r].name).join(', ')})` : ''));
       const bars: ResearchRow['bars'] = [];
       const barBox = el('div', 'rbars');
@@ -386,9 +445,7 @@ export class Hud {
         if (need === undefined) continue;
         const line = el('div', 'rbar');
         const label = el('span', 'rbar-label');
-        const dot = el('span', 'dot');
-        dot.style.background = ITEMS[item].color;
-        label.append(dot, document.createTextNode(ITEMS[item].name));
+        label.append(makeItemDot(item), document.createTextNode(ITEMS[item].name));
         const track = el('div', 'rtrack');
         const fill = el('div', 'rfill');
         track.appendChild(fill);
@@ -436,6 +493,29 @@ export class Hud {
   setMuted(muted: boolean): void {
     this.muteBtn.textContent = muted ? '🔇 소리 끔' : '🔊 소리';
     this.muteBtn.classList.toggle('active', !muted);
+  }
+
+  setHudIconSheet(url: string | null): void {
+    if (url) document.documentElement.style.setProperty('--hud-sheet', `url("${url}")`);
+    else document.documentElement.style.removeProperty('--hud-sheet');
+  }
+
+  setGraphicsMode(mode: GraphicsMode, assets: AtlasStatus): void {
+    document.documentElement.dataset.graphics = mode;
+    document.documentElement.dataset.assets = assets;
+    if (mode === 'classic') {
+      this.graphicsBtn.textContent = '◻ 클래식';
+      this.graphicsBtn.classList.remove('active');
+    } else if (assets === 'failed') {
+      this.graphicsBtn.textContent = '◻ 폴백';
+      this.graphicsBtn.classList.remove('active');
+    } else if (assets === 'ready') {
+      this.graphicsBtn.textContent = '🎨 스프라이트';
+      this.graphicsBtn.classList.add('active');
+    } else {
+      this.graphicsBtn.textContent = '🎨 로딩…';
+      this.graphicsBtn.classList.add('active');
+    }
   }
 
   toast(message: string, ms = 1800): void {
@@ -634,9 +714,7 @@ export class Hud {
       this.graphLegend.textContent = '';
       for (const id of shown) {
         const item = el('span', 'legend-item');
-        const dot = el('span', 'dot');
-        dot.style.background = ITEMS[id].color;
-        item.append(dot, document.createTextNode(ITEMS[id].name));
+        item.append(makeItemDot(id), document.createTextNode(ITEMS[id].name));
         this.graphLegend.appendChild(item);
       }
     }
@@ -714,7 +792,9 @@ export class Hud {
     }
     this.inspector.hidden = false;
     const spec = BUILDINGS[b.kind];
-    this.inspTitle.textContent = spec.name;
+    this.inspIcon.style.setProperty('--ic-pos', hudIconSlot(b.kind).posCss);
+    this.inspIcon.dataset.icon = b.kind;
+    this.inspTitleText.textContent = spec.name;
     this.inspBody.textContent = '';
     for (const [k, v] of this.describe(engine, b)) {
       const row = el('div', 'kv');

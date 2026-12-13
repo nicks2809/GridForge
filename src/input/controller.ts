@@ -164,6 +164,7 @@ export interface ControllerCallbacks {
   onSpeedStep(delta: number): void;
   onSound?(cue: SoundCue): void;
   onToggleMute?(): void;
+  onToggleGraphics?(): void;
 }
 
 type DragMode = 'none' | 'place' | 'remove' | 'pan' | 'select' | 'wire' | 'unwire';
@@ -581,6 +582,9 @@ export class InputController {
         break;
       case 'KeyM':
         this.cb.onToggleMute?.();
+        break;
+      case 'KeyV':
+        this.cb.onToggleGraphics?.();
         break;
       case 'Escape':
         this.state.tool = null;

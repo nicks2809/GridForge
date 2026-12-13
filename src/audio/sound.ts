@@ -5,9 +5,10 @@
  * - 재생이 끝난 노드는 onended에서 disconnect한다.
  * - 음소거 설정은 localStorage(`gridforge.settings`)에 저장한다.
  */
+import { loadSettings, saveSettings } from '../settings';
+
 export type SoundName = 'place' | 'remove' | 'error' | 'research' | 'explore' | 'toggle';
 
-const SETTINGS_KEY = 'gridforge.settings';
 /** 같은 효과음 최소 재생 간격(드래그 연속 배치 시 과밀 방지) */
 const MIN_INTERVAL_MS = 45;
 
@@ -44,17 +45,7 @@ export class SoundFx {
   private readonly cleanups: Array<() => void> = [];
 
   constructor() {
-    try {
-      const raw = localStorage.getItem(SETTINGS_KEY);
-      if (raw) {
-        const parsed: unknown = JSON.parse(raw);
-        if (typeof parsed === 'object' && parsed !== null) {
-          this.mutedFlag = (parsed as { muted?: unknown }).muted === true;
-        }
-      }
-    } catch {
-      this.mutedFlag = false;
-    }
+    this.mutedFlag = loadSettings().muted;
     const unlock = (): void => this.unlock();
     window.addEventListener('pointerdown', unlock, true);
     window.addEventListener('keydown', unlock, true);
@@ -75,11 +66,7 @@ export class SoundFx {
 
   setMuted(on: boolean): void {
     this.mutedFlag = on;
-    try {
-      localStorage.setItem(SETTINGS_KEY, JSON.stringify({ muted: on }));
-    } catch {
-      /* 저장 실패는 무시(설정은 세션 내 유지) */
-    }
+    saveSettings({ muted: on });
   }
 
   /** 사용자 제스처에서 호출: 컨텍스트 생성 및 resume */

@@ -199,6 +199,7 @@ body {
   margin-right: 6px;
   border: 1px solid rgba(0, 0, 0, 0.5);
   vertical-align: -1px;
+  background: var(--dot);
 }
 
 .panel h3.sub {
@@ -325,6 +326,7 @@ body {
   width: 12px;
   height: 12px;
   border-radius: 3px;
+  background: var(--swatch);
 }
 
 #help {
@@ -572,7 +574,7 @@ body {
 
 .rbar {
   display: grid;
-  grid-template-columns: 78px 1fr 52px;
+  grid-template-columns: 84px 1fr 52px;
   align-items: center;
   gap: 6px;
   font-size: 11px;
@@ -745,4 +747,72 @@ body {
   gap: 6px;
   font-size: 11px;
   margin-top: 3px;
+}
+
+/* ---- 6주차: 스프라이트 HUD 아이콘 · 배지 ---- */
+.ui-icon {
+  display: none;
+  flex-shrink: 0;
+}
+
+#insp-title {
+  display: flex;
+  align-items: center;
+}
+
+.rname,
+.gname {
+  display: inline-flex;
+  align-items: center;
+}
+
+:root[data-graphics='sprite'][data-assets='ready'] .swatch[data-icon] {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  background-color: transparent;
+  background-image: var(--hud-sheet);
+  background-size: 800% 600%;
+  background-position: var(--ic-pos);
+  background-repeat: no-repeat;
+  flex-shrink: 0;
+}
+
+:root[data-graphics='sprite'][data-assets='ready'] .dot[data-icon] {
+  width: 15px;
+  height: 15px;
+  border-radius: 2px;
+  border: none;
+  vertical-align: -3px;
+  background-color: transparent;
+  background-image: var(--hud-sheet);
+  background-size: 800% 600%;
+  background-position: var(--ic-pos);
+  background-repeat: no-repeat;
+}
+
+:root[data-graphics='sprite'][data-assets='ready'] .ui-icon {
+  display: inline-block;
+  background-image: var(--hud-sheet);
+  background-size: 800% 600%;
+  background-position: var(--ic-pos);
+  background-repeat: no-repeat;
+}
+
+.ui-icon.insp-icon {
+  width: 18px;
+  height: 18px;
+  margin-right: 6px;
+}
+
+.ui-icon.research-icon {
+  width: 18px;
+  height: 18px;
+  margin-right: 5px;
+}
+
+.ui-icon.goal-badge {
+  width: 18px;
+  height: 18px;
+  margin-right: 5px;
 }
