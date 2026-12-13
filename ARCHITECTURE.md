@@ -8,9 +8,11 @@
 flowchart LR
   subgraph Browser
     main["main.ts (고정 틱 루프 / 저장)"]
+    settings["settings.ts (환경 설정)"]
     input["input/controller.ts"]
     hud["ui/hud.ts (DOM)"]
     render["render/renderer.ts + camera.ts (Canvas2D)"]
+    assets["render/assets.ts (아틀라스·밉·패턴)"]
     minimap["render/minimap.ts"]
     audio["audio/sound.ts (Web Audio)"]
   end
@@ -40,6 +42,11 @@ flowchart LR
   minimap -->|읽기 전용| engine
   main --> engine
   main --> audio
+  main --> settings
+  main --> assets
+  audio --> settings
+  render --> assets
+  hud --> assets
   engine --> transport
   engine --> production
   engine --> power
@@ -213,7 +220,7 @@ interface SaveSnapshotV5 {
   droneDeliveries: number;                    // v5: 드론 하역 누적(목표 카운터)
 }
 ```
-- `localStorage` 키: `gridforge.save.v5`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v5 키가 없으면 `gridforge.save.v4` → `v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 효과음 설정은 별도 키 `gridforge.settings`.
+- `localStorage` 키: `gridforge.save.v5`, 10초 주기 + 탭 숨김/종료 시 자동 저장. v5 키가 없으면 `gridforge.save.v4` → `v3` → `v2` → `v1` 순서로 읽어 마이그레이션(기존 키는 삭제하지 않음). 사용자 설정(음소거 `muted` · 그래픽 모드 `graphics: 'sprite' | 'classic'`)은 별도 키 `gridforge.settings`에 `src/settings.ts`를 통해 병합 저장한다(레거시 `{muted}` 하위 호환).
 - `deserializeWorld`는 v1 → `migrateV1toV2` → `migrateV2toV3` → `migrateV3toV4` → `migrateV4toV5` 체인 후 v5 규칙으로 검증하며, 예외 대신 `{ok:false, error}`를 반환한다. 검증: 스키마 버전·좌표 범위·레지스트리 ID·점유 충돌·허브 유일성·(전기) 채굴기 자원 위치(탐사 재현 후 자원 코드 기준, 고갈 타일 허용)·레시피-설비 계열·`inputCursor`/`idleTicks`·통계 링 버퍼·재고·연구, **v4 추가**: filter(`hasFilter` = 벨트 센서·재고 센서·요청 상자만)·amount(요청 상자 ≤ 48, 조건 게이트 ≤ 9999, 그 외 = 0)·gateOp·control(제어 가능 건물만)·signal(게이트만 1)·wires(범위·정렬·중복)·mined(자원 타일·용량 이하·정렬)·explorations(자원·좌표·반경 1..8, 최대 1000)·drones(소속 포트 존재·좌표/에너지 범위·단계-화물 일관성·비가동 시 `src = dst = 0`·id 오름차순 < nextDroneId; 가동 시 `src`/`dst`는 철거되었을 수 있어 id 범위만), **v5 추가**: preset(레지스트리 ID)·goals(`[id, tick]` 쌍, 알려진 id, 중복 없음, tick 비감소·현재 tick 이하)·droneDeliveries(비음수 정수).
 - `progress`/`cooldown`은 유한 비음수 실수(전력 만족도에 따른 소수 진행), `fuelTicks`·`idleTicks`는 정수.
 - `migrateV1toV2`(순수 함수): `schemaVersion=2`, 모든 건물 `inputCursor=0`, 통계에 신규 아이템 0 보충. v1 픽스처(`tests/fixtures/save-v1.json`, v1 코드로 생성)로 회귀 테스트.
@@ -229,8 +236,13 @@ interface SaveSnapshotV5 {
 - 렌더 핫루프에서 객체/배열/문자열 생성 금지(스크래치 객체 재사용, 폰트 문자열 캐시). 병목 배지는 정수 상태 코드로 판정.
 - 청사진 붙여넣기 고스트의 엔트리별 배치 가능 여부(`pasteValid`)는 렌더러가 아닌 컨트롤러가 호버 타일 변경·월드 변경·HUD 주기(200ms, 재고 변동)마다 계산해 캐시한다.
 - 처리량 그래프는 HUD 갱신 주기(200ms)에만 별도 `<canvas>`에 다시 그린다.
-- `Renderer.dispose()`는 `ResizeObserver`를, `App.dispose()`는 `requestAnimationFrame`·타이머·이벤트 리스너·미니맵·사운드를 해제한다(Vite HMR 대응).
-- **LOD**: 타일당 16px 미만이면 건물을 종류별 일괄 사각형 경로(`drawSimpleBatch`)로, 자원은 자갈 없이 그린다. 6px 미만은 벨트 아이템 생략. 상세 모드에서도 벨트·벨트 센서 바탕은 바탕/테두리/쉐브론 3개의 일괄 경로(`drawBeltsBatch`, save/rotate/clip 없음), 자원 타일은 자원별 일괄 경로.
+- `Renderer.dispose()`는 `ResizeObserver`를, `SpriteAtlas.dispose()`는 런타임 밉/패턴/시트 참조를, `App.dispose()`는 `requestAnimationFrame`·타이머·이벤트 리스너·미니맵·사운드·아틀라스를 해제한다(Vite HMR 대응).
+- **스프라이트 아틀라스(`render/assets.ts`) & 그래픽 모드**:
+  - `public/assets/atlas.png`(1024×1024 투명 PNG, 46프레임 100% 패킹)과 `atlas.json`(버전·크기·프레임 좌표·소켓 앵커)을 `BASE_URL` 기준으로 비동기 로드한다. `validateAtlasManifest`가 필수 프레임(건물 19·아이템 8·오버레이/드론 6·지형/광맥/고갈 5·도구 아이콘 3·목표 단계 배지 5)·경계·비겹침을 검증한다.
+  - 로드 완료 시 3단 밉(128/64/32px, 2px 패딩 + 벨트 진행 축 에지 복제) 시트에 회전 가능 본체 11종을 4방향 사전 베이크하고, 지면·광맥 3종·고갈 데칼은 2×2 타일 주기 `CanvasPattern`으로, HUD 아이콘(가동부·발광·쉐브론 합성)은 단일 8×6 데이터 URL 시트(`--hud-sheet`)로 구성한다.
+  - 로드 전·404·손상 시 예외나 콘솔 오류 없이 `status = 'failed'`로 전환하고 즉시 기존 절차적 도형(클래식 벡터)으로 폴백한다. 그래픽 모드 토글(`V` 키 또는 상단 바 버튼)은 `gridforge.settings`에 영속화되며 `documentElement.dataset.graphics`로 HUD 아이콘까지 즉시 전환한다.
+  - 가동부(채굴기 드릴·조립기 기어·드론 로터)는 본체와 분리된 오버레이로 `setTransform` 직접 설정(할당·`save/restore` 없음)으로 회전하며, 용광로·발전기는 사전 렌더된 방사형 발광 캔버스로 맥동한다. 전선은 스프라이트 상세 모드에서 중앙 크로스암(`y + 0.5`)에 연결된다.
+- **LOD**: 타일당 16px 미만이면 그래픽 모드와 무관하게 건물을 종류별 일괄 사각형 경로(`drawSimpleBatch`)로, 자원은 패턴·자갈 없이 단색 일괄로 그린다. 10px 미만은 아이템을 벡터 점으로, 6px 미만은 벨트 아이템을 생략한다. 상세 모드에서도 지형/광맥/고갈은 패턴 일괄 채움, 벨트 쉐브론은 일괄 경로 1회로 그린다.
 - 신호선은 건물 위 오버레이(값 > 0 네트워크는 밝은 녹색, 같은 네트워크 인접 칸만 연결선), 신호선 도구 선택 시 굵게. 제어 건물은 우하단 사각(초록 가동/빨강 정지). 드론은 `px,py → x,y`를 `alpha`로 보간.
 - 미니맵(`render/minimap.ts`)은 HUD 주기(200ms)에만 갱신: 타일 1개 = 1px `ImageData`(맵 크기 변경 시에만 재생성) → 오프스크린 캔버스 → 168px로 확대, 뷰포트 사각형, 클릭/드래그 = 카메라 이동.
 - 효과음(`audio/sound.ts`): 첫 `pointerdown`/`keydown` 캡처 단계에서 `AudioContext` 생성·`resume()`(첫 클릭 효과음 누락 방지), 실행 상태가 아니면 재생하지 않음. 램프는 `setValueAtTime` 앵커 후 `exponentialRampToValueAtTime`(최소 0.0001), 재생 끝난 노드는 `onended`에서 `disconnect`. 같은 소리 최소 간격 45ms. 시뮬레이션과 무관(결정론 영향 없음).
@@ -240,14 +252,14 @@ interface SaveSnapshotV5 {
 
 ### 성능 기준선 / WebWorker 분리 판단
 - 완료 기준 벤치마크(`tests/benchmark.test.ts`, `buildTenThousand`): 128×128 헤드리스 월드 건물 12,434(전기 채굴·제련·신호·드론 218기 혼합), 200틱 평균 < 25ms/틱(20TPS 예산 50ms의 50%)을 단언. 측정 평균 약 3.1~3.5ms/틱, p95 약 4.8~5.8ms(타일 인덱스 에포크 `marks`·종류별 파생 목록·`gridIndexByTile` 적용 후).
-- 브라우저 실측(헤드리스 Chromium, 같은 월드 주입): 시뮬레이션 `step` 평균 약 2.1~2.4ms/틱, 실제 렌더 루프에서 20.0~20.1 TPS 유지(기본 줌·최소 줌, 소프트웨어 래스터 약 26~31 FPS).
+- 브라우저 실측(헤드리스 Chromium, 1만 건물 월드 주입): 4주차 클래식 모드 시뮬레이션 `step` 평균 2.1~2.4ms/틱 · 20.0~20.1 TPS(약 26~31 FPS), 6주차 스프라이트 모드(10,500 건물) 기본 줌 19.95 TPS · 최소 줌 LOD 19.99 TPS 유지.
 - 판단: 메인 스레드 시뮬레이션이 1배속 예산의 약 5~7%만 사용하므로 **WebWorker 분리는 보류**. 필요 시 설계: `src/sim`은 DOM 무의존이므로 워커에서 `SimulationEngine`을 소유하고, 메인은 커맨드(`CommandHistory` 호출)를 메시지로 보내며, 워커는 틱마다 렌더용 최소 상태(건물 위치/종류/방향/아이템/활성, 드론 좌표)를 `Transferable` 배열로 게시한다. 렌더러의 `engine` 직접 참조를 읽기 전용 뷰 인터페이스로 교체하는 것이 선행 작업이다.
 
 ## 5. 확장 지점
 | 추가 대상 | 위치 |
 | :--- | :--- |
-| 아이템 / 레시피 | `registry.ts`의 `ITEM_IDS`, `ITEMS`, `RECIPES` (+ 세이브 검증은 자동 반영, 통계·재고 항목 추가 시 마이그레이션에 보충 로직 필요). 연구 해금이 필요하면 `RESEARCH[].unlocksRecipes`, 아니면 `INITIAL_RECIPES` |
-| 신규 건물 | `types.ts` `BuildingKind` → `registry.ts` `BUILDINGS`(전력 소비/공급·속도 포함)·`BUILD_COSTS`·`BUILDABLE_KINDS`·해금(`INITIAL_BUILDINGS` 또는 `RESEARCH[].unlocksBuildings`)·필요 시 `isControllable`/`isOutputKind`/`isChestKind` → `engine.step` 처리 → `transport.acceptItem` → `renderer.drawShape`·`SIMPLE_COLORS` → `minimap.KIND_HEX` → `controller.TOOL_ORDER/TOOL_KEYS` → `hud` 라벨·인스펙터 |
+| 아이템 / 레시피 | `registry.ts`의 `ITEM_IDS`, `ITEMS`, `RECIPES` (+ 세이브 검증은 자동 반영, 통계·재고 항목 추가 시 마이그레이션에 보충 로직 필요). 연구 해금이 필요하면 `RESEARCH[].unlocksRecipes`, 아니면 `INITIAL_RECIPES`. 스프라이트는 `art/PROMPTS.md` 스타일로 생성 후 `art/sprites/` + `tools/build_atlas.py` 재패킹 |
+| 신규 건물 | `types.ts` `BuildingKind` → `registry.ts` `BUILDINGS`(전력 소비/공급·속도 포함)·`BUILD_COSTS`·`BUILDABLE_KINDS`·해금(`INITIAL_BUILDINGS` 또는 `RESEARCH[].unlocksBuildings`)·필요 시 `isControllable`/`isOutputKind`/`isChestKind` → `engine.step` 처리 → `transport.acceptItem` → `art/sprites/` + `tools/build_atlas.py`(아틀라스 슬롯 확장 시 `ATLAS_SIZE` 갱신) → `render/assets.ts`(`ROTATE_BODY_KINDS`·HUD 합성) → `renderer.drawShape`·`SIMPLE_COLORS` → `minimap.KIND_HEX` → `controller.TOOL_ORDER/TOOL_KEYS` → `hud` 라벨·아이콘·인스펙터 |
 | 신규 건물 설정 | `types.ts` `BuildingConfig` + `BuildingEntity` 필드(세이브 스키마 변경) → `registry.buildingConfigOf/isValidConfig`(엔진 `configure`·청사진 v2 파서 공용 규칙) → `history` config 레코드·청사진 복사는 자동 적용 → `hud.updateConfig` 컨트롤 |
 | 신규 목표 | `types.ts` `GoalId` + `registry.ts` `GOALS`(단계·조건). 기존 조건 종류로 표현되면 로직 변경 없음, 새 조건은 `GoalCondition` + `goals.conditionProgress` 분기 추가(누적 카운터가 필요하면 세이브 스키마 변경). 세이브는 미달성 id를 저장하지 않으므로 목표 추가만으로는 스키마 변경 불필요 |
 | 신규 맵 프리셋 | `types.ts` `MapPresetId` + `registry.ts` `MAP_PRESET_IDS`·`MAP_PRESETS`(배율). HUD 셀렉트는 자동 반영 |
