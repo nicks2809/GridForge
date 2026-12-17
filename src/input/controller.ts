@@ -11,7 +11,9 @@ export type Tool = BuildingKind | 'remove' | 'blueprint' | 'wire' | null;
 /** 툴바에 노출되는 도구 식별자('tunnel'은 입구/출구 자동 교대 도구) */
 export type ToolId =
   | 'belt'
+  | 'fast_belt'
   | 'splitter'
+  | 'filter_splitter'
   | 'tunnel'
   | 'chest'
   | 'miner'
@@ -19,6 +21,7 @@ export type ToolId =
   | 'assembler'
   | 'electric_miner'
   | 'electric_assembler'
+  | 'advanced_assembler'
   | 'generator'
   | 'pole'
   | 'wire'
@@ -34,7 +37,9 @@ export type ToolId =
 /** 툴바 순서 */
 export const TOOL_ORDER: readonly ToolId[] = [
   'belt',
+  'fast_belt',
   'splitter',
+  'filter_splitter',
   'tunnel',
   'chest',
   'miner',
@@ -42,6 +47,7 @@ export const TOOL_ORDER: readonly ToolId[] = [
   'assembler',
   'electric_miner',
   'electric_assembler',
+  'advanced_assembler',
   'generator',
   'pole',
   'wire',
@@ -58,7 +64,9 @@ export const TOOL_ORDER: readonly ToolId[] = [
 /** 도구별 단축키(KeyboardEvent.code) */
 export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
   belt: 'Digit1',
+  fast_belt: 'KeyF',
   splitter: 'Digit2',
+  filter_splitter: 'KeyJ',
   tunnel: 'Digit3',
   chest: 'Digit4',
   miner: 'Digit5',
@@ -66,6 +74,7 @@ export const TOOL_KEYS: Readonly<Record<ToolId, string>> = {
   assembler: 'Digit7',
   electric_miner: 'Digit8',
   electric_assembler: 'Digit9',
+  advanced_assembler: 'Digit0',
   generator: 'KeyG',
   pole: 'KeyP',
   wire: 'KeyL',
@@ -410,14 +419,15 @@ export class InputController {
       } else if (this.dragMode === 'unwire') {
         this.unwireAt(nx, ny);
       } else if (isBuildTool(this.state.tool)) {
-        if (this.state.tool === 'belt') {
+        const tool = this.state.tool;
+        if (tool === 'belt' || tool === 'fast_belt') {
           const dir = dirFromDelta(sx, sy);
           this.state.dir = dir;
-          // 직전 타일 벨트를 이동 방향으로 회전(코너 자동 형성)
+          // 직전 타일의 같은 종류 벨트를 이동 방향으로 회전(코너 자동 형성)
           const prev = engine.getBuildingAt(this.lastTileX, this.lastTileY);
-          if (prev && prev.kind === 'belt') history.place('belt', prev.x, prev.y, dir);
+          if (prev && prev.kind === tool) history.place(tool, prev.x, prev.y, dir);
         }
-        history.place(this.state.tool, nx, ny, this.state.dir);
+        history.place(tool, nx, ny, this.state.dir);
       }
       this.lastTileX = nx;
       this.lastTileY = ny;

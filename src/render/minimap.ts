@@ -19,6 +19,9 @@ function hexRgb(hex: string): [number, number, number] {
 
 const KIND_HEX: Readonly<Record<BuildingKind, string>> = {
   belt: '#c9a640',
+  fast_belt: '#e0533a',
+  filter_splitter: '#3fbfae',
+  advanced_assembler: '#7f86e0',
   belt_sensor: '#5dd6a0',
   splitter: '#4f8fc0',
   tunnel_in: '#8a6d2a',

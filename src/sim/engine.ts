@@ -28,12 +28,13 @@ import {
   WIRE_COST,
   WIRE_UNLOCKED_BY,
   buildingConfigOf,
+  isInPlaceReplace,
   isMachineKind,
+  isRecipeAllowed,
   isValidConfig,
   isMinerKind,
   isOutputKind,
   isTransportKind,
-  recipeClassOf,
 } from './registry';
 import type { GoalSpec } from './registry';
 import { buildCostOf, canAfford, pay, refund, shortageOf } from './economy';
@@ -63,7 +64,7 @@ import type {
   RecipeId,
   ResearchId,
   ResourceType,
-  SaveSnapshotV5,
+  SaveSnapshotV6,
   WorldState,
 } from './types';
 
@@ -177,6 +178,7 @@ export class SimulationEngine {
       else if (k === 'miner') tickMiner(w, b);
       else if (k === 'electric_miner') tickMiner(w, b, BUILDINGS.electric_miner.speed * this.power.satisfactionOf(b));
       else if (k === 'electric_assembler') tickMachine(b, BUILDINGS.electric_assembler.speed * this.power.satisfactionOf(b));
+      else if (k === 'advanced_assembler') tickMachine(b, BUILDINGS.advanced_assembler.speed * this.power.satisfactionOf(b));
       else tickMachine(b);
       updateIdle(b);
     }
@@ -230,7 +232,7 @@ export class SimulationEngine {
   }
 
   /**
-   * 배치 가능 여부 검사(단일 관문). 같은 위치의 벨트는 방향 교체(무료)로 간주한다.
+   * 배치 가능 여부 검사(단일 관문). 같은 위치의 같은 종류 벨트(벨트·고속 벨트)는 방향 교체(무료)로 간주한다.
    * 진행 모드에서는 해금·허브 재고도 검사한다.
    */
   canPlace(kind: BuildingKind, x: number, y: number, opts?: PlaceCheckOptions): PlaceResult {
@@ -244,7 +246,7 @@ export class SimulationEngine {
       for (let dx = 0; dx < spec.width; dx++) {
         if (!this.isInBounds(x + dx, y + dy)) return { ok: false, reason: '맵 범위를 벗어났습니다.' };
         const existing = this.getBuildingAt(x + dx, y + dy);
-        if (existing && !(kind === 'belt' && existing.kind === 'belt')) {
+        if (existing && !isInPlaceReplace(existing.kind, kind)) {
           return { ok: false, reason: '이미 건물이 있습니다.' };
         }
         if (existing) replacesBelt = true;
@@ -268,7 +270,7 @@ export class SimulationEngine {
     const check = this.canPlace(kind, x, y);
     if (!check.ok) return check;
     const existing = this.getBuildingAt(x, y);
-    if (existing && existing.kind === 'belt' && kind === 'belt') {
+    if (existing && isInPlaceReplace(existing.kind, kind)) {
       existing.dir = dir;
       return { ok: true, id: existing.id };
     }
@@ -318,7 +320,7 @@ export class SimulationEngine {
     if (!b || !isMachineKind(b.kind)) return false;
     if (recipe === null) {
       if (b.kind !== 'furnace') return false;
-    } else if (RECIPES[recipe].machine !== recipeClassOf(b.kind)) {
+    } else if (!isRecipeAllowed(b.kind, recipe)) {
       return false;
     }
     if (b.recipe === recipe) return true;
@@ -535,7 +537,7 @@ export class SimulationEngine {
     return bottleneckStatus(this.world, b, this.power.satisfactionOf(b));
   }
 
-  serialize(): SaveSnapshotV5 {
+  serialize(): SaveSnapshotV6 {
     return serializeWorld(this.world);
   }
 }

@@ -35,7 +35,7 @@ export type TextureFrameName = 'ground' | 'ore_iron' | 'ore_copper' | 'ore_coal'
 
 export type ToolIconFrameName = 'icon_wire' | 'icon_blueprint' | 'icon_remove';
 
-export type BadgeFrameName = 'badge_stage1' | 'badge_stage2' | 'badge_stage3' | 'badge_stage4' | 'badge_stage5';
+export type BadgeFrameName = 'badge_stage1' | 'badge_stage2' | 'badge_stage3' | 'badge_stage4' | 'badge_stage5' | 'badge_stage6';
 
 export type HudIconId = BuildingKind | ItemId | ToolIconFrameName | BadgeFrameName | 'drone';
 
@@ -60,9 +60,10 @@ const BADGE_MANIFEST_NAMES: readonly BadgeFrameName[] = [
   'badge_stage3',
   'badge_stage4',
   'badge_stage5',
+  'badge_stage6',
 ];
 
-/** 매니페스트 검증 시 반드시 존재해야 하는 프레임 키 전체 목록(46종) */
+/** 매니페스트 검증 시 반드시 존재해야 하는 프레임 키 전체 목록(52종: 건물 22·아이템 10·오버레이 6·텍스처 5·도구 3·배지 6) */
 export const REQUIRED_ATLAS_FRAMES: readonly string[] = [
   ...BUILDING_KINDS,
   ...ITEM_IDS,
@@ -75,26 +76,29 @@ export const REQUIRED_ATLAS_FRAMES: readonly string[] = [
 /** 방향(0..3)에 따라 본체 스프라이트 자체를 회전시켜 사전 베이크할 건물 목록 */
 export const ROTATE_BODY_KINDS: ReadonlySet<BuildingKind> = new Set<BuildingKind>([
   'belt',
+  'fast_belt',
   'belt_sensor',
   'splitter',
+  'filter_splitter',
   'tunnel_in',
   'tunnel_out',
   'miner',
   'electric_miner',
   'assembler',
   'electric_assembler',
+  'advanced_assembler',
   'logic_gate',
   'chest_sensor',
 ]);
 
 /** 상하 진행 축으로 이음매 없이 타일링해야 하는 벨트형 건물 */
-const TILE_EDGE_KINDS: ReadonlySet<BuildingKind> = new Set<BuildingKind>(['belt', 'belt_sensor']);
+const TILE_EDGE_KINDS: ReadonlySet<BuildingKind> = new Set<BuildingKind>(['belt', 'fast_belt', 'belt_sensor']);
 
 /** 런타임 밉 해상도(1×1 타일당 픽셀) */
 const MIP_TILE_SIZES = [128, 64, 32] as const;
 const MIP_PAD = 2;
 
-/** HUD 합성 아이콘 시트 격자 규격(48칸: 건물 19 + 아이템 8 + 도구 3 + 배지 5 + 드론 1 = 36 사용) */
+/** HUD 합성 아이콘 시트 격자 규격(48칸: 건물 22 + 아이템 10 + 도구 3 + 배지 6 + 드론 1 = 42 사용) */
 export const HUD_SHEET_COLS = 8;
 export const HUD_SHEET_ROWS = 6;
 const HUD_ICON_PX = 48;
@@ -459,10 +463,10 @@ export class SpriteAtlas {
     glowFurnace: HTMLCanvasElement,
     glowGenerator: HTMLCanvasElement,
   ): MipCache {
-    // 1×1 슬롯 총수: 회전 11×4 + 비회전 7×1 + 아이템 8 + 오버레이 8 = 67칸, + hub 2×2(1개)
+    // 슬롯 총수: 2×2(허브 1 + 고급 조립기 회전 4) × 4칸 + 회전 1×1 13×4 + 비회전 7 + 아이템 10 + 오버레이 8 = 97칸
     const slot = tilePx + MIP_PAD * 2;
     const cols = 10;
-    const rows = 8; // 행 0..1 좌측 2칸은 hub, 나머지 76칸 중 67칸 사용
+    const rows = 11; // 110칸 중 97칸 사용(2×2를 먼저 할당해 단편화 방지)
     const sheet = makeCanvas(cols * slot, rows * slot);
     const ctx = sheet.getContext('2d');
     if (!ctx) throw new Error('오프스크린 2D 컨텍스트 생성 실패');
@@ -542,24 +546,21 @@ export class SpriteAtlas {
     };
 
     const buildings = {} as Record<BuildingKind, readonly [SpriteRect, SpriteRect, SpriteRect, SpriteRect]>;
-    // 2×2 hub를 먼저 좌상단에 배치
-    const hubF = manifest.frames.hub!;
-    const hubRect = blit(img, hubF.x, hubF.y, hubF.w, hubF.h, 2, 0, false, hubF.anchor);
-    buildings.hub = [hubRect, hubRect, hubRect, hubRect];
-
-    for (const kind of BUILDING_KINDS) {
-      if (kind === 'hub') continue;
+    // 2×2 건물(허브 → 회전 대형 설비)을 먼저 배치한 뒤 1×1을 채운다
+    const ordered = [...BUILDING_KINDS].sort((a, b) => BUILDINGS[b].width - BUILDINGS[a].width);
+    for (const kind of ordered) {
       const f = manifest.frames[kind]!;
+      const span = (BUILDINGS[kind].width >= 2 ? 2 : 1) as 1 | 2;
       const extrude = TILE_EDGE_KINDS.has(kind);
       if (ROTATE_BODY_KINDS.has(kind)) {
         buildings[kind] = [
-          blit(img, f.x, f.y, f.w, f.h, 1, 0, extrude, f.anchor),
-          blit(img, f.x, f.y, f.w, f.h, 1, 1, extrude, f.anchor),
-          blit(img, f.x, f.y, f.w, f.h, 1, 2, extrude, f.anchor),
-          blit(img, f.x, f.y, f.w, f.h, 1, 3, extrude, f.anchor),
+          blit(img, f.x, f.y, f.w, f.h, span, 0, extrude, f.anchor),
+          blit(img, f.x, f.y, f.w, f.h, span, 1, extrude, f.anchor),
+          blit(img, f.x, f.y, f.w, f.h, span, 2, extrude, f.anchor),
+          blit(img, f.x, f.y, f.w, f.h, span, 3, extrude, f.anchor),
         ];
       } else {
-        const r = blit(img, f.x, f.y, f.w, f.h, 1, 0, false, f.anchor);
+        const r = blit(img, f.x, f.y, f.w, f.h, span, 0, false, f.anchor);
         buildings[kind] = [r, r, r, r];
       }
     }
@@ -625,14 +626,14 @@ export class SpriteAtlas {
         drawFrame('drill_electric', ax - ar, ay - ar, ar * 2, ar * 2);
       } else if (id === 'assembler') {
         drawFrame('gear_assembler', ax - ar, ay - ar, ar * 2, ar * 2);
-      } else if (id === 'electric_assembler') {
+      } else if (id === 'electric_assembler' || id === 'advanced_assembler') {
         drawFrame('gear_electric', ax - ar, ay - ar, ar * 2, ar * 2);
       } else if (id === 'furnace') {
         ctx.drawImage(glowFurnace, ax - ar, ay - ar, ar * 2, ar * 2);
       } else if (id === 'generator') {
         ctx.drawImage(glowGenerator, ax - ar, ay - ar, ar * 2, ar * 2);
-      } else if (id === 'belt') {
-        ctx.strokeStyle = '#d6b13a';
+      } else if (id === 'belt' || id === 'fast_belt') {
+        ctx.strokeStyle = id === 'fast_belt' ? '#ffd34d' : '#d6b13a';
         ctx.lineWidth = 2.5;
         ctx.beginPath();
         ctx.moveTo(ox + drawSize * 0.3, oy + drawSize * 0.62);

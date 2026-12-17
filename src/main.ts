@@ -16,9 +16,10 @@ import { InputController, createInteractionState } from './input/controller';
 import type { InteractionState } from './input/controller';
 import { Hud, SPEEDS } from './ui/hud';
 
-const SAVE_KEY = 'gridforge.save.v5';
-/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v5로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
+const SAVE_KEY = 'gridforge.save.v6';
+/** 이전 주차 세이브 키(읽기 전용 폴백: 불러오면 v6으로 마이그레이션 후 SAVE_KEY에 저장, 기존 키는 보존) */
 const LEGACY_SAVE_KEYS: ReadonlyArray<readonly [string, string]> = [
+  ['gridforge.save.v5', '5·6주차(v5)'],
   ['gridforge.save.v4', '4주차(v4)'],
   ['gridforge.save.v3', '3주차(v3)'],
   ['gridforge.save.v2', '2주차(v2)'],
@@ -179,7 +180,7 @@ class App {
         return {
           engine: r.engine,
           message: legacyLabel
-            ? `${legacyLabel} 세이브를 v5로 변환해 불러왔습니다${r.engine.sandbox ? '(샌드박스 모드 유지)' : ''}.`
+            ? `${legacyLabel} 세이브를 v6으로 변환해 불러왔습니다${r.engine.sandbox ? '(샌드박스 모드 유지)' : ''}.`
             : '저장된 게임을 불러왔습니다.',
         };
       }

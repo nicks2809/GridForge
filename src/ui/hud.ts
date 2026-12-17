@@ -56,7 +56,9 @@ const CONTROL_LABELS: readonly string[] = ['신호 무관', '신호 > 0일 때 �
 const DIR_NAMES = ['북', '동', '남', '서'];
 const TOOL_LABELS: Record<ToolId, string> = {
   belt: '벨트',
+  fast_belt: '고속 벨트',
   splitter: BUILDINGS.splitter.name,
+  filter_splitter: '필터 분배',
   tunnel: '지하 벨트',
   chest: '상자',
   miner: BUILDINGS.miner.name,
@@ -64,6 +66,7 @@ const TOOL_LABELS: Record<ToolId, string> = {
   assembler: BUILDINGS.assembler.name,
   electric_miner: BUILDINGS.electric_miner.name,
   electric_assembler: BUILDINGS.electric_assembler.name,
+  advanced_assembler: BUILDINGS.advanced_assembler.name,
   generator: '발전기',
   pole: BUILDINGS.pole.name,
   wire: '신호선',
@@ -78,7 +81,9 @@ const TOOL_LABELS: Record<ToolId, string> = {
 };
 const TOOL_SWATCH: Record<ToolId, string> = {
   belt: '#d6b13a',
+  fast_belt: '#e0533a',
   splitter: '#3b6a8f',
+  filter_splitter: '#3fbfae',
   tunnel: '#8a6d2a',
   chest: '#8b6a3e',
   miner: '#a8925f',
@@ -86,6 +91,7 @@ const TOOL_SWATCH: Record<ToolId, string> = {
   assembler: '#9fc1de',
   electric_miner: '#d8c26a',
   electric_assembler: '#7fd1ff',
+  advanced_assembler: '#7f86e0',
   generator: '#c95b3c',
   pole: '#b8a07a',
   wire: '#6effaa',
@@ -100,7 +106,9 @@ const TOOL_SWATCH: Record<ToolId, string> = {
 };
 const TOOL_TITLES: Record<ToolId, string> = {
   belt: BUILDINGS.belt.description,
+  fast_belt: BUILDINGS.fast_belt.description,
   splitter: BUILDINGS.splitter.description,
+  filter_splitter: `${BUILDINGS.filter_splitter.description} 인스펙터에서 선별 아이템을 지정하세요.`,
   tunnel: '입구를 놓으면 다음 클릭은 출구(같은 방향, 사이 최대 4칸)가 됩니다.',
   chest: BUILDINGS.chest.description,
   miner: BUILDINGS.miner.description,
@@ -108,6 +116,7 @@ const TOOL_TITLES: Record<ToolId, string> = {
   assembler: BUILDINGS.assembler.description,
   electric_miner: BUILDINGS.electric_miner.description,
   electric_assembler: BUILDINGS.electric_assembler.description,
+  advanced_assembler: `${BUILDINGS.advanced_assembler.description} 커서 칸이 좌상단이며, 화살표가 출력 포트 칸을 가리킵니다.`,
   generator: BUILDINGS.generator.description,
   pole: BUILDINGS.pole.description,
   wire: '드래그로 신호선을 칠합니다(건물 아래에도 가능). 우클릭 드래그 = 신호선 철거. 4방향 인접 칸이 하나의 네트워크.',
@@ -122,7 +131,9 @@ const TOOL_TITLES: Record<ToolId, string> = {
 };
 const TOOL_ICONS: Readonly<Record<ToolId, HudIconId>> = {
   belt: 'belt',
+  fast_belt: 'fast_belt',
   splitter: 'splitter',
+  filter_splitter: 'filter_splitter',
   tunnel: 'tunnel_in',
   chest: 'chest',
   miner: 'miner',
@@ -130,6 +141,7 @@ const TOOL_ICONS: Readonly<Record<ToolId, HudIconId>> = {
   assembler: 'assembler',
   electric_miner: 'electric_miner',
   electric_assembler: 'electric_assembler',
+  advanced_assembler: 'advanced_assembler',
   generator: 'generator',
   pole: 'pole',
   wire: 'icon_wire',
@@ -149,6 +161,9 @@ const RESEARCH_ICONS: Readonly<Record<ResearchId, HudIconId>> = {
   automation: 'electric_assembler',
   circuit_network: 'logic_gate',
   robotics: 'drone_port',
+  fast_logistics: 'fast_belt',
+  advanced_assembly: 'advanced_assembler',
+  core_project: 'grid_core',
 };
 const RESEARCH_STATUS_LABELS: Record<ResearchStatus, string> = {
   done: '완료',
@@ -351,7 +366,7 @@ export class Hud {
       root.title = g.description;
       const head = el('div', 'goal-head');
       const gname = el('span', 'gname');
-      const badgeId = `badge_stage${Math.max(1, Math.min(5, g.stage))}` as BadgeFrameName;
+      const badgeId = `badge_stage${Math.max(1, Math.min(6, g.stage))}` as BadgeFrameName;
       gname.append(makeUiIcon('goal-badge', badgeId), document.createTextNode(g.name));
       head.append(gname, el('span', 'gdesc', g.description));
       const line = el('div', 'goal-bar');
@@ -857,7 +872,7 @@ export class Hud {
     };
     if (cfg.filter !== undefined) {
       const sel = el('select', 'cfg-input');
-      const none = el('option', undefined, b.kind === 'requester_chest' ? '(미지정)' : '(전체)');
+      const none = el('option', undefined, b.kind === 'requester_chest' ? '(미지정)' : b.kind === 'filter_splitter' ? '(없음 · 일반 분배)' : '(전체)');
       none.value = '';
       sel.appendChild(none);
       for (const id of ITEM_IDS) {
@@ -867,7 +882,10 @@ export class Hud {
       }
       sel.value = cfg.filter ?? '';
       sel.addEventListener('change', () => this.cb.onConfigure({ filter: sel.value === '' ? null : (sel.value as ItemId) }));
-      field(b.kind === 'belt_sensor' ? '감지 아이템' : b.kind === 'chest_sensor' ? '집계 아이템' : '요청 아이템', sel);
+      field(
+        b.kind === 'belt_sensor' ? '감지 아이템' : b.kind === 'chest_sensor' ? '집계 아이템' : b.kind === 'filter_splitter' ? '선별 아이템(정면)' : '요청 아이템',
+        sel,
+      );
     }
     if (cfg.gateOp !== undefined) {
       const sel = el('select', 'cfg-input');
@@ -933,9 +951,16 @@ export class Hud {
     if (BUILDINGS[b.kind].rotatable) rows.push(['방향', DIR_NAMES[b.dir] ?? '?']);
     switch (b.kind) {
       case 'belt':
+      case 'fast_belt':
       case 'splitter':
         rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
         if (b.kind === 'splitter') rows.push(['다음 출력', b.splitterToggle === 0 ? '좌측' : '우측']);
+        if (b.kind === 'fast_belt') rows.push(['속도', '4틱/칸 (분당 300)']);
+        break;
+      case 'filter_splitter':
+        rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
+        rows.push(['선별(정면)', b.filter ? ITEMS[b.filter].name : '없음(일반 분배)']);
+        rows.push(['다음 측면 출력', b.splitterToggle === 0 ? '좌측' : '우측']);
         break;
       case 'belt_sensor':
         rows.push(['운반', b.item ? ITEMS[b.item].name : '없음']);
@@ -1006,7 +1031,8 @@ export class Hud {
       }
       case 'furnace':
       case 'assembler':
-      case 'electric_assembler': {
+      case 'electric_assembler':
+      case 'advanced_assembler': {
         const recipe = b.recipe ? RECIPES[b.recipe] : null;
         rows.push(['레시피', recipe ? recipe.name : '자동(미정)']);
         rows.push(['상태', this.statusText(engine, b)]);
@@ -1014,7 +1040,14 @@ export class Hud {
         rows.push(['입력', formatStacks(b.input)]);
         rows.push(['출력', formatStacks(b.output)]);
         if (b.kind === 'furnace') rows.push(['잔여 연료', `${b.fuelTicks}틱`]);
-        if (b.kind === 'electric_assembler') this.powerRows(engine, b, rows);
+        if (b.kind === 'electric_assembler' || b.kind === 'advanced_assembler') this.powerRows(engine, b, rows);
+        if (b.kind === 'advanced_assembler') {
+          const DXS = [0, 1, 0, -1];
+          const DYS = [-1, 0, 1, 0];
+          const fx = b.dir === 1 || b.dir === 2 ? b.x + 1 : b.x;
+          const fy = b.dir === 2 || b.dir === 3 ? b.y + 1 : b.y;
+          rows.push(['출력 포트', `(${fx + DXS[b.dir]!}, ${fy + DYS[b.dir]!})`]);
+        }
         break;
       }
       case 'generator':

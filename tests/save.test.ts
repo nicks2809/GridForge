@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { SimulationEngine } from '../src/sim/engine';
-import { migrateV1toV2, migrateV2toV3, migrateV3toV4, migrateV4toV5 } from '../src/sim/save';
+import { SAVE_SCHEMA_VERSION, migrateV1toV2, migrateV2toV3, migrateV3toV4, migrateV4toV5, migrateV5toV6 } from '../src/sim/save';
 import { computeDepositCaps } from '../src/sim/deposits';
 import { isGoalCompleted } from '../src/sim/goals';
 import { beltLoop, buildRealTerrainPowered, newEngine } from './helpers';
@@ -12,6 +12,11 @@ import v2FixtureJson from './fixtures/save-v2.json?raw';
 import v3FixtureJson from './fixtures/save-v3.json?raw';
 // v4 코드(커밋 2b3c9f6)로 실제 생성한 세이브(시드 4040, tick 400: 진행 모드·신호선 10칸·센서·게이트·제어 벨트·드론 2기·채굴량·탐사 1회·물류 연구 진행 중)
 import v4FixtureJson from './fixtures/save-v4.json?raw';
+// v5 코드(커밋 a60940c)로 실제 생성한 세이브(시드 5050, rich 프리셋, tick 800: 진행 모드·연구 3종 완료 + 자동화 진행 중·목표 4종·신호선·센서·게이트·제어 벨트·드론 2기·채굴량·탐사 1회)
+import v5FixtureJson from './fixtures/save-v5.json?raw';
+
+/** v6에서 추가된 아이템을 0으로 보충한 재고(이전 버전 픽스처 비교용) */
+const withV6Items = (inv: Record<string, number>) => ({ ...inv, advanced_circuit: 0, grid_core: 0 });
 
 /**
  * 시드 지형(강제 자원 지정 없이)만으로 생산 라인을 구성한다.
@@ -121,7 +126,7 @@ describe('save', () => {
       expect(stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
     });
 
-    it('v1 세이브를 불러와 상태를 보존하고 현재 버전(v5)으로 재저장·재로드 후 동일하게 진행한다', () => {
+    it('v1 세이브를 불러와 상태를 보존하고 현재 버전으로 재저장·재로드 후 동일하게 진행한다', () => {
       const raw = JSON.parse(v1Json);
       const r = SimulationEngine.fromJSON(v1Json);
       if (!r.ok) throw new Error(r.error);
@@ -136,9 +141,9 @@ describe('save', () => {
       );
       expect(e.countHeldItems()).toBe(heldV1);
 
-      const v5Json = JSON.stringify(e.serialize());
-      expect(JSON.parse(v5Json).schemaVersion).toBe(5);
-      const r2 = SimulationEngine.fromJSON(v5Json);
+      const curJson = JSON.stringify(e.serialize());
+      expect(JSON.parse(curJson).schemaVersion).toBe(SAVE_SCHEMA_VERSION);
+      const r2 = SimulationEngine.fromJSON(curJson);
       if (!r2.ok) throw new Error(r2.error);
       e.stepMany(1200);
       r2.engine.stepMany(1200);
@@ -182,7 +187,7 @@ describe('save', () => {
     expect(a.startResearch('logistics').ok).toBe(true);
     a.stepMany(4321);
     const snap = a.serialize();
-    expect(snap.schemaVersion).toBe(5);
+    expect(snap.schemaVersion).toBe(SAVE_SCHEMA_VERSION);
     expect(snap.sandbox).toBe(false);
     expect(snap.research.active).toBe('logistics');
     // 시작 재고(철판 150 - 건설 31)에서 철판 30, 톱니 12(전량) 투입
@@ -325,7 +330,7 @@ describe('save', () => {
       expect([m.wires, m.drones, m.mined, m.explorations, m.nextDroneId]).toEqual([[], [], [], [], 1]);
     });
 
-    it('v3 세이브를 불러와 진행 모드·재고·연구를 보존하고 현재 버전(v5) 재저장·재로드 후 동일하게 진행한다', () => {
+    it('v3 세이브를 불러와 진행 모드·재고·연구를 보존하고 현재 버전 재저장·재로드 후 동일하게 진행한다', () => {
       const raw = JSON.parse(v3FixtureJson);
       const r = SimulationEngine.fromJSON(v3FixtureJson);
       if (!r.ok) throw new Error(r.error);
@@ -333,7 +338,7 @@ describe('save', () => {
       expect(e.tick).toBe(raw.tick);
       expect(e.world.buildingList.length).toBe(raw.buildings.length);
       expect(e.sandbox).toBe(false);
-      expect(e.inventory).toEqual(raw.inventory);
+      expect(e.inventory).toEqual(withV6Items(raw.inventory));
       expect(e.world.research.active).toBe('electricity');
       expect(e.world.research.completed).toEqual(['logistics', 'electronics']);
       expect(e.isUnlocked('splitter')).toBe(true);
@@ -348,7 +353,7 @@ describe('save', () => {
         eng.world.buildingList.filter((b) => b.kind === 'chest').reduce((s, b) => s + Object.values(b.output).reduce((a, n) => a + (n ?? 0), 0), 0);
       const chestsBefore = chestTotal(e);
       const json = JSON.stringify(e.serialize());
-      expect(JSON.parse(json).schemaVersion).toBe(5);
+      expect(JSON.parse(json).schemaVersion).toBe(SAVE_SCHEMA_VERSION);
       const r2 = SimulationEngine.fromJSON(json);
       if (!r2.ok) throw new Error(r2.error);
       e.stepMany(1500);
@@ -446,7 +451,7 @@ describe('save', () => {
       expect(m.buildings).toBe(raw.buildings); // 건물 필드 변경 없음
     });
 
-    it('v4 세이브를 불러와 신호·드론·매장량·연구를 보존하고 v5 재저장·재로드 후 동일하게 진행한다', () => {
+    it('v4 세이브를 불러와 신호·드론·매장량·연구를 보존하고 현재 버전 재저장·재로드 후 동일하게 진행한다', () => {
       const raw = JSON.parse(v4FixtureJson);
       const r = SimulationEngine.fromJSON(v4FixtureJson);
       if (!r.ok) throw new Error(r.error);
@@ -454,7 +459,7 @@ describe('save', () => {
       expect(e.tick).toBe(400);
       expect(e.preset).toBe('standard');
       expect(e.sandbox).toBe(false);
-      expect(e.inventory).toEqual(raw.inventory);
+      expect(e.inventory).toEqual(withV6Items(raw.inventory));
       expect(e.world.research.active).toBe('logistics');
       expect(e.world.buildingList).toHaveLength(raw.buildings.length);
       // 표준 프리셋 = v4 매장 용량과 동일
@@ -471,7 +476,7 @@ describe('save', () => {
       expect(snap.goals.completed).toEqual([]);
 
       const json = JSON.stringify(snap);
-      expect(JSON.parse(json).schemaVersion).toBe(5);
+      expect(JSON.parse(json).schemaVersion).toBe(SAVE_SCHEMA_VERSION);
       const r2 = SimulationEngine.fromJSON(json);
       if (!r2.ok) throw new Error(r2.error);
       e.stepMany(1500);
@@ -548,6 +553,130 @@ describe('save', () => {
         expect(Array.from(r.engine.world.resources)).toEqual(Array.from(a.world.resources));
         expect(Array.from(r.engine.world.depositCap)).toEqual(Array.from(a.world.depositCap));
       }
+    });
+  });
+
+  describe('v5 → v6 마이그레이션', () => {
+    it('픽스처는 v5 형식이다(v6 아이템 통계·재고 없음, 진행 상태 풍부)', () => {
+      const raw = JSON.parse(v5FixtureJson);
+      expect(raw.schemaVersion).toBe(5);
+      expect(raw.preset).toBe('rich');
+      expect(raw.sandbox).toBe(false);
+      for (const id of ['advanced_circuit', 'grid_core']) {
+        expect(id in raw.inventory).toBe(false);
+        expect(id in raw.stats.delivered).toBe(false);
+        expect(id in raw.stats.buckets).toBe(false);
+        expect(id in raw.stats.history).toBe(false);
+      }
+      expect(raw.goals.completed.length).toBeGreaterThan(0);
+      expect(raw.drones).toHaveLength(2);
+      expect(raw.wires.length).toBeGreaterThan(0);
+      expect(raw.mined.length).toBeGreaterThan(0);
+      expect(raw.explorations).toHaveLength(1);
+      expect(raw.research.active).toBe('automation');
+    });
+
+    it('migrateV5toV6는 입력을 변경하지 않는 순수 함수이며 신규 아이템만 0으로 보충한다', () => {
+      const raw = JSON.parse(v5FixtureJson);
+      const before = JSON.stringify(raw);
+      const m = migrateV5toV6(raw) as any;
+      expect(JSON.stringify(raw)).toBe(before);
+      expect(m.schemaVersion).toBe(6);
+      expect(m.buildings).toBe(raw.buildings); // 건물 필드 변경 없음
+      expect(m.inventory).toEqual(withV6Items(raw.inventory));
+      expect(m.stats.delivered.advanced_circuit).toBe(0);
+      expect(m.stats.buckets.grid_core).toEqual(new Array(60).fill(0));
+      expect(m.stats.history.advanced_circuit).toEqual(new Array(60).fill(0));
+      expect(m.stats.delivered.iron_plate).toBe(raw.stats.delivered.iron_plate);
+      // 멱등: 이미 있는 항목은 덮어쓰지 않는다
+      const again = migrateV5toV6({ ...m, schemaVersion: 5, inventory: { ...m.inventory, grid_core: 7 } }) as any;
+      expect(again.inventory.grid_core).toBe(7);
+    });
+
+    it('v5 세이브를 불러와 전체 상태를 보존하고 v6 재저장·재로드 후 동일하게 진행한다', () => {
+      const raw = JSON.parse(v5FixtureJson);
+      const r = SimulationEngine.fromJSON(v5FixtureJson);
+      if (!r.ok) throw new Error(r.error);
+      const e = r.engine;
+      expect(e.tick).toBe(raw.tick);
+      expect(e.preset).toBe('rich');
+      expect(e.sandbox).toBe(false);
+      expect(e.inventory).toEqual(withV6Items(raw.inventory));
+      const snap = e.serialize();
+      expect(snap.schemaVersion).toBe(6);
+      expect(snap.buildings).toEqual(raw.buildings);
+      expect(snap.wires).toEqual(raw.wires);
+      expect(snap.drones).toEqual(raw.drones);
+      expect(snap.mined).toEqual(raw.mined);
+      expect(snap.explorations).toEqual(raw.explorations);
+      expect(snap.goals).toEqual(raw.goals);
+      expect(snap.research).toEqual({ ...raw.research, progress: { ...raw.research.progress, fast_logistics: {}, advanced_assembly: {}, core_project: {} } });
+      expect(snap.droneDeliveries).toBe(raw.droneDeliveries);
+      expect(e.world.research.active).toBe('automation');
+      // v5 시절 연구 상태로는 7주차 건물이 잠겨 있다
+      expect(e.isUnlocked('fast_belt')).toBe(false);
+      expect(e.isUnlocked('advanced_assembler')).toBe(false);
+
+      const json = JSON.stringify(snap);
+      const r2 = SimulationEngine.fromJSON(json);
+      if (!r2.ok) throw new Error(r2.error);
+      expect(JSON.stringify(r2.engine.serialize())).toBe(json);
+      e.stepMany(1500);
+      r2.engine.stepMany(1500);
+      expect(JSON.stringify(r2.engine.serialize())).toBe(JSON.stringify(e.serialize()));
+      expect(e.world.droneDeliveries).toBeGreaterThanOrEqual(raw.droneDeliveries);
+    });
+
+    it('손상된 v5 세이브는 마이그레이션 후에도 거부된다', () => {
+      const raw = JSON.parse(v5FixtureJson);
+      raw.goals.completed.push(['moon_base', 1]);
+      expect(SimulationEngine.fromSnapshot(raw).ok).toBe(false);
+    });
+  });
+
+  describe('v6 손상 데이터 거부', () => {
+    const base = () => {
+      const e = newEngine(61);
+      e.place('filter_splitter', 5, 5, 1);
+      e.configure(5, 5, { filter: 'gear' });
+      e.place('fast_belt', 4, 5, 1);
+      e.place('advanced_assembler', 10, 10, 2);
+      e.setRecipe(10, 10, 'grid_core');
+      e.stepMany(20);
+      return JSON.parse(JSON.stringify(e.serialize()));
+    };
+    const idx = (d: any, kind: string) => d.buildings.findIndex((b: any) => b.kind === kind);
+    const patch = (d: any, kind: string, p: Record<string, unknown>) => ({
+      ...d,
+      buildings: d.buildings.map((b: any, i: number) => (i === idx(d, kind) ? { ...b, ...p } : b)),
+    });
+    const cases: Array<[string, (d: any) => unknown]> = [
+      ['v6 아이템 재고 누락', (d) => ({ ...d, inventory: { ...d.inventory, grid_core: undefined } })],
+      ['v6 아이템 통계 누락', (d) => ({ ...d, stats: { ...d.stats, delivered: { ...d.stats.delivered, advanced_circuit: undefined } } })],
+      ['필터 분배기 알 수 없는 filter', (d) => patch(d, 'filter_splitter', { filter: 'gold' })],
+      ['필터 분배기 amount', (d) => patch(d, 'filter_splitter', { amount: 3 })],
+      ['고급 조립기 용광로 레시피', (d) => patch(d, 'advanced_assembler', { recipe: 'smelt_iron' })],
+      ['조립기 고급 레시피', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: d.nextId, kind: 'assembler', x: 0, y: 0, recipe: 'advanced_circuit' }], nextId: d.nextId + 1 })],
+      ['2×2 맵 범위 초과', (d) => patch(d, 'advanced_assembler', { x: 63, y: 10 })],
+      ['2×2 겹침', (d) => ({ ...d, buildings: [...d.buildings, { ...d.buildings[0], id: d.nextId, kind: 'belt', x: 11, y: 11 }], nextId: d.nextId + 1 })],
+    ];
+    for (const [name, mutate] of cases) {
+      it(name, () => {
+        const r = SimulationEngine.fromSnapshot(mutate(base()));
+        expect(r.ok).toBe(false);
+        if (!r.ok) expect(r.error.length).toBeGreaterThan(0);
+      });
+    }
+
+    it('정상 v6(필터 분배기·고속 벨트·2×2 고급 조립기 포함)는 수락되고 재저장 결과가 같다', () => {
+      const d = base();
+      expect(d.schemaVersion).toBe(6);
+      const r = SimulationEngine.fromSnapshot(d);
+      if (!r.ok) throw new Error(r.error);
+      expect(JSON.parse(JSON.stringify(r.engine.serialize()))).toEqual(d);
+      expect(r.engine.getBuildingAt(11, 11)!.kind).toBe('advanced_assembler');
+      expect(r.engine.getBuildingAt(11, 11)!.recipe).toBe('grid_core');
+      expect(r.engine.getBuildingAt(5, 5)!.filter).toBe('gear');
     });
   });
 });

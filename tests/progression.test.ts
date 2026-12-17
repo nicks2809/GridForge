@@ -42,12 +42,16 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
   it('시작 재고로 채굴·제련·조립 라인을 짓고 연구 6종을 완료해 모든 건물을 해금한다', () => {
     const e = SimulationEngine.create(31337, { sandbox: false });
     const week4Kinds: BuildingKind[] = ['belt_sensor', 'logic_gate', 'chest_sensor', 'drone_port', 'provider_chest', 'requester_chest'];
+    const week7Kinds: BuildingKind[] = ['fast_belt', 'filter_splitter', 'advanced_assembler'];
     expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([
+      'fast_belt',
       'splitter',
+      'filter_splitter',
       'tunnel_in',
       'tunnel_out',
       'electric_miner',
       'electric_assembler',
+      'advanced_assembler',
       'generator',
       'pole',
       ...week4Kinds,
@@ -112,10 +116,10 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     research(e, 'automation');
     const doneTick = e.tick;
 
-    // 3주차 연구 4종 완료 → 3주차 건물·전 레시피 해금(4주차 건물은 회로망·로보틱스 연구 필요)
+    // 3주차 연구 4종 완료 → 3주차 건물·기본 레시피 해금(4주차 건물은 회로망·로보틱스, 7주차 건물·레시피는 최종 연구 티어 필요)
     expect(e.world.research.completed).toEqual(['logistics', 'electronics', 'electricity', 'automation']);
-    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual(week4Kinds);
-    expect(RECIPE_IDS.filter((r) => !e.isRecipeUnlocked(r))).toEqual([]);
+    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual(BUILDABLE_KINDS.filter((k) => week4Kinds.includes(k) || week7Kinds.includes(k)));
+    expect(RECIPE_IDS.filter((r) => !e.isRecipeUnlocked(r))).toEqual(['advanced_circuit', 'grid_core']);
 
     // 전기 채굴기용 회로를 확보한 뒤 회로 조립기를 철거(비용 환불)하고 벨트로 되돌려 철판 납품 재개
     // → 해금된 전력 설비를 실제 비용으로 건설
@@ -147,8 +151,8 @@ describe('progression (완료 기준: 신규 맵 → 연구로 전 건물 해금
     expect(e.isWireUnlocked()).toBe(true);
     expect(e.isUnlocked('logic_gate')).toBe(true);
     research(e, 'robotics');
-    expect(RESEARCH_IDS.every((id) => e.world.research.completed.includes(id))).toBe(true);
-    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual([]);
+    expect(RESEARCH_IDS.slice(0, 6).every((id) => e.world.research.completed.includes(id))).toBe(true);
+    expect(BUILDABLE_KINDS.filter((k) => !e.isUnlocked(k))).toEqual(week7Kinds);
     stepUntil(e, () => e.canAfford(e.costOf('drone_port')), 20_000, 'drone port cost');
     mustPlace(e, 'drone_port', 43, 22, 0);
     expect(e.world.drones.length).toBe(2);

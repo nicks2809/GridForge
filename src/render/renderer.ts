@@ -3,6 +3,7 @@ import {
   BUILDINGS,
   DRONE_LAUNCH_ENERGY,
   DRONE_PORT_RANGE,
+  FAST_BELT_SPEED,
   ITEMS,
   POLE_SUPPLY_RADIUS,
   RESOURCE_BY_CODE,
@@ -14,6 +15,9 @@ import {
 } from '../sim/registry';
 import { MachineStatus } from '../sim/production';
 import { chestSensorReading, sensorReads } from '../sim/signals';
+import { createBuilding } from '../sim/worldGen';
+import { outputPort } from '../sim/footprint';
+import type { PortScratch } from '../sim/footprint';
 import { DX, DY } from '../sim/types';
 import type { SimulationEngine } from '../sim/engine';
 import type { BuildingEntity, BuildingKind, Direction, ItemId } from '../sim/types';
@@ -37,8 +41,12 @@ const COLORS = {
   coalPebble: '#4b4f58',
   beltBase: '#2b2f36',
   beltEdge: '#4a515c',
+  fastBeltEdge: '#c2482f',
   beltChevron: '#d6b13a',
+  fastChevron: '#ffd34d',
   splitter: '#3b6a8f',
+  filterSplitter: '#2f6f78',
+  filterMesh: '#3fbfae',
   tunnel: '#5c4a24',
   tunnelMouth: '#15171b',
   tunnelLink: 'rgba(214,177,58,0.35)',
@@ -52,6 +60,8 @@ const COLORS = {
   assemblerGear: '#9fc1de',
   eAssembler: '#2f5a6e',
   eAssemblerGear: '#8fe0ff',
+  advAssembler: '#3a3f6b',
+  advAssemblerGear: '#7ff0ff',
   chest: '#6e5332',
   chestBand: '#a7834f',
   generator: '#5a2f26',
@@ -115,8 +125,10 @@ const LOD_SCALE = 16;
 /** 저배율 단순 도형 색 */
 const SIMPLE_COLORS: Readonly<Record<BuildingKind, string>> = {
   belt: '#5a5236',
+  fast_belt: '#7a3a2c',
   belt_sensor: '#2e6b5e',
   splitter: '#3b6a8f',
+  filter_splitter: '#2f6f78',
   tunnel_in: '#5c4a24',
   tunnel_out: '#5c4a24',
   miner: '#8a7650',
@@ -124,6 +136,7 @@ const SIMPLE_COLORS: Readonly<Record<BuildingKind, string>> = {
   furnace: '#8a4a3a',
   assembler: '#4a6f92',
   electric_assembler: '#3f7f98',
+  advanced_assembler: '#4a4f86',
   chest: '#8b6a3e',
   generator: '#9a4a36',
   pole: '#b8a07a',
@@ -138,12 +151,17 @@ const SIMPLE_KINDS = Object.keys(SIMPLE_COLORS) as BuildingKind[];
 
 /** 벨트형 노드가 화면 범위 안인지(일괄 경로용) */
 function beltVisible(b: BuildingEntity, x0: number, y0: number, x1: number, y1: number): boolean {
-  return (b.kind === 'belt' || b.kind === 'belt_sensor') && b.x >= x0 - 1 && b.x <= x1 && b.y >= y0 - 1 && b.y <= y1;
+  return (b.kind === 'belt' || b.kind === 'fast_belt' || b.kind === 'belt_sensor') && b.x >= x0 - 1 && b.x <= x1 && b.y >= y0 - 1 && b.y <= y1;
+}
+
+/** 배치 고스트에 쇠브론을 그리는 벨트형 종류 */
+function isBeltShape(kind: BuildingKind): boolean {
+  return kind === 'belt' || kind === 'fast_belt' || kind === 'belt_sensor';
 }
 
 /** 전신주 공급 영역 오버레이를 보여 줄 도구 */
 function showsSupplyArea(tool: Tool): boolean {
-  return tool === 'pole' || tool === 'generator' || tool === 'electric_miner' || tool === 'electric_assembler';
+  return tool === 'pole' || tool === 'generator' || tool === 'electric_miner' || tool === 'electric_assembler' || tool === 'advanced_assembler';
 }
 
 const RESOURCE_COLORS: readonly (readonly [string, string] | null)[] = [
@@ -198,6 +216,10 @@ export class Renderer {
   private tfF = 0;
   private anchorX = 0;
   private anchorY = 0;
+  /** 다중 타일 출력 포트 계산 스크래치(할당 방지) */
+  private readonly port: PortScratch = { x: 0, y: 0, fromX: 0, fromY: 0 };
+  /** 고스트 출력 포트 계산용 가상 건물(종류·좌표·방향만 갱신) */
+  private readonly portProbe: BuildingEntity = createBuilding(0, 'advanced_assembler', 0, 0, 0);
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -390,7 +412,7 @@ export class Renderer {
       this.drawBeltsBatch(list, world.signalOff, world.width, x0, y0, x1, y1, t, px);
       for (let i = 0; i < list.length; i++) {
         const b = list[i]!;
-        if (b.kind === 'belt' && b.control === 0) continue;
+        if ((b.kind === 'belt' || b.kind === 'fast_belt') && b.control === 0) continue;
         const spec = BUILDINGS[b.kind];
         if (b.x + spec.width < x0 || b.x > x1 || b.y + spec.height < y0 || b.y > y1) continue;
         this.drawBuilding(engine, b, t, px, ui.showBottlenecks);
@@ -421,7 +443,7 @@ export class Renderer {
       if (b.item === null || !isTransportKind(b.kind)) continue;
       if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
       const stopped = b.control !== 0 && world.signalOff[b.y * world.width + b.x] === 1;
-      const p = !stopped && b.progress < 1 ? Math.min(1, b.progress + BELT_SPEED * alpha) : Math.min(1, b.progress);
+      const p = !stopped && b.progress < 1 ? Math.min(1, b.progress + (b.kind === 'fast_belt' ? FAST_BELT_SPEED : BELT_SPEED) * alpha) : Math.min(1, b.progress);
       // 지하 입구는 타일 중앙에서 사라지도록 절반까지만 이동
       const off = b.kind === 'tunnel_in' ? (p - 1) * 0.5 : p - 0.5;
       const cx = b.x + 0.5 + (b.dir === 1 ? off : b.dir === 3 ? -off : 0);
@@ -501,12 +523,13 @@ export class Renderer {
         const en = entries[i]!;
         const ex = ox + en.dx;
         const ey = oy + en.dy;
+        const sp = BUILDINGS[en.kind];
         ctx.globalAlpha = 0.55;
         this.drawShape(en.kind, ex, ey, en.dir, t, false, px);
         ctx.globalAlpha = 1;
         ctx.fillStyle = ui.pasteValid[i] === 1 ? COLORS.ghostOk : COLORS.ghostBad;
-        ctx.fillRect(ex, ey, 1, 1);
-        if (BUILDINGS[en.kind].rotatable) this.drawArrow(ex, ey, en.dir, px);
+        ctx.fillRect(ex, ey, sp.width, sp.height);
+        if (sp.rotatable) this.drawOutputArrow(en.kind, ex, ey, en.dir, px);
       }
       ctx.strokeStyle = ui.pasteOk ? COLORS.blueprint : COLORS.boltBad;
       ctx.lineWidth = 2 * px;
@@ -536,12 +559,13 @@ export class Renderer {
         ctx.strokeRect(hx + 0.04, hy + 0.04, 0.92, 0.92);
       } else if (ui.tool !== null) {
         const ok = engine.canPlace(ui.tool, hx, hy).ok;
+        const sp = BUILDINGS[ui.tool];
         ctx.globalAlpha = 0.6;
         this.drawShape(ui.tool, hx, hy, ui.dir, t, false, px);
         ctx.globalAlpha = 1;
         ctx.fillStyle = ok ? COLORS.ghostOk : COLORS.ghostBad;
-        ctx.fillRect(hx, hy, 1, 1);
-        if (BUILDINGS[ui.tool].rotatable) this.drawArrow(hx, hy, ui.dir, px);
+        ctx.fillRect(hx, hy, sp.width, sp.height);
+        if (sp.rotatable) this.drawOutputArrow(ui.tool, hx, hy, ui.dir, px);
       } else {
         ctx.strokeStyle = 'rgba(255,255,255,0.35)';
         ctx.lineWidth = 1.5 * px;
@@ -574,21 +598,28 @@ export class Renderer {
   }
 
   private drawBuilding(engine: SimulationEngine, b: BuildingEntity, t: number, px: number, bottlenecks: boolean): void {
-    // 벨트·벨트 센서 바탕은 drawBeltsBatch가 이미 그렸다
+    // 벨트·고속 벨트·벨트 센서 바탕은 drawBeltsBatch가 이미 그렸다
     if (b.kind === 'belt_sensor') {
       if (!this.useSprites) this.drawSensorRing(b.x, b.y);
-    } else if (b.kind !== 'belt') {
+    } else if (b.kind !== 'belt' && b.kind !== 'fast_belt') {
       this.drawShape(b.kind, b.x, b.y, b.dir, t, b.active, px);
     }
     const ctx = this.ctx;
+    const spec = BUILDINGS[b.kind];
+    const bw = spec.width;
+    const bh = spec.height;
     if (isOutputKind(b.kind)) {
-      this.drawArrow(b.x, b.y, b.dir, px);
+      this.drawOutputArrow(b.kind, b.x, b.y, b.dir, px);
       if (!b.active && b.kind !== 'chest' && b.kind !== 'requester_chest') {
         ctx.fillStyle = this.useSprites ? COLORS.idleSprite : COLORS.idle;
-        ctx.fillRect(b.x + 0.08, b.y + 0.08, 0.84, 0.84);
+        ctx.fillRect(b.x + 0.08, b.y + 0.08, bw - 0.16, bh - 0.16);
       }
     }
     switch (b.kind) {
+      case 'filter_splitter':
+        // 선별 아이템 표시(중앙 소형 아이콘)
+        if (b.filter !== null) this.drawItem(b.filter, b.x + 0.5, b.y + 0.5, 0.13, px);
+        break;
       case 'belt_sensor':
         this.drawLamp(b.x + 0.5, b.y + 0.5, sensorReads(b));
         break;
@@ -624,12 +655,12 @@ export class Renderer {
       ctx.fillStyle = engine.world.signalOff[b.y * engine.world.width + b.x] === 1 ? COLORS.ctlOff : COLORS.ctlOn;
       ctx.strokeStyle = 'rgba(0,0,0,0.7)';
       ctx.lineWidth = Math.max(px, 0.03);
-      ctx.fillRect(b.x + 0.7, b.y + 0.7, 0.2, 0.2);
-      ctx.strokeRect(b.x + 0.7, b.y + 0.7, 0.2, 0.2);
+      ctx.fillRect(b.x + bw - 0.3, b.y + bh - 0.3, 0.2, 0.2);
+      ctx.strokeRect(b.x + bw - 0.3, b.y + bh - 0.3, 0.2, 0.2);
     }
     if (isPowerConsumer(b.kind)) {
       const s = engine.power.satisfactionOf(b);
-      if (s < 0.999) this.drawBolt(b.x, b.y, s <= 0 ? COLORS.boltBad : COLORS.boltLow);
+      if (s < 0.999) this.drawBolt(b.x + bw - 1, b.y, s <= 0 ? COLORS.boltBad : COLORS.boltLow);
     }
     if (bottlenecks && (isMinerKind(b.kind) || isMachineKind(b.kind))) {
       const code = engine.bottleneckOf(b);
@@ -670,23 +701,27 @@ export class Renderer {
         if (beltVisible(b, x0, y0, x1, y1)) ctx.rect(b.x + 0.06, b.y + 0.06, 0.88, 0.88);
       }
       ctx.fill();
-      ctx.fillStyle = COLORS.beltEdge;
-      ctx.beginPath();
-      for (let i = 0; i < list.length; i++) {
-        const b = list[i]!;
-        if (!beltVisible(b, x0, y0, x1, y1)) continue;
-        if ((b.dir & 1) === 0) {
-          ctx.rect(b.x + 0.06, b.y, 0.08, 1);
-          ctx.rect(b.x + 0.86, b.y, 0.08, 1);
-        } else {
-          ctx.rect(b.x, b.y + 0.06, 1, 0.08);
-          ctx.rect(b.x, b.y + 0.86, 1, 0.08);
+      for (let pass = 0; pass < 2; pass++) {
+        const fastPass = pass === 1;
+        ctx.fillStyle = fastPass ? COLORS.fastBeltEdge : COLORS.beltEdge;
+        ctx.beginPath();
+        for (let i = 0; i < list.length; i++) {
+          const b = list[i]!;
+          if (!beltVisible(b, x0, y0, x1, y1) || (b.kind === 'fast_belt') !== fastPass) continue;
+          if ((b.dir & 1) === 0) {
+            ctx.rect(b.x + 0.06, b.y, 0.08, 1);
+            ctx.rect(b.x + 0.86, b.y, 0.08, 1);
+          } else {
+            ctx.rect(b.x, b.y + 0.06, 1, 0.08);
+            ctx.rect(b.x, b.y + 0.86, 1, 0.08);
+          }
         }
+        ctx.fill();
       }
-      ctx.fill();
     }
-    // 쉐브론: 로컬 좌표(진행 방향 = -y)를 방향별 회전 후 경로에 추가
+    // 쉐브론: 로컬 좌표(진행 방향 = -y)를 방향별 회전 후 경로에 추가(고속 벨트는 2배 위상 속도)
     const phase = (t * BELT_SPEED) % 0.5;
+    const phaseFast = (t * FAST_BELT_SPEED) % 0.5;
     ctx.strokeStyle = COLORS.beltChevron;
     ctx.lineWidth = Math.max(px * 1.5, 0.06);
     ctx.globalAlpha = this.useSprites ? 0.48 : 0.55;
@@ -694,7 +729,7 @@ export class Renderer {
     for (let i = 0; i < list.length; i++) {
       const b = list[i]!;
       if (!beltVisible(b, x0, y0, x1, y1)) continue;
-      const bp = b.control !== 0 && signalOff[b.y * width + b.x] === 1 ? 0 : phase;
+      const bp = b.control !== 0 && signalOff[b.y * width + b.x] === 1 ? 0 : b.kind === 'fast_belt' ? phaseFast : phase;
       const cx = b.x + 0.5;
       const cy = b.y + 0.5;
       for (let k = 0; k < 3; k++) {
@@ -851,24 +886,25 @@ export class Renderer {
     if (cargo) this.drawItem(cargo, x, y + 0.2, 0.09, px);
   }
 
-  /** 북향 기준 앵커 좌표를 방향(dir)에 맞게 회전해 스크래치 필드에 저장(할당 없음) */
-  private computeAnchor(x: number, y: number, dir: Direction, rect: SpriteRect, rotateBody: boolean): void {
+  /** 북향 기준 앵커 좌표를 방향(dir)에 맞게 회전해 스크래치 필드에 저장(할당 없음). n = 정사각 풋프린트 타일 수 */
+  private computeAnchor(x: number, y: number, dir: Direction, rect: SpriteRect, rotateBody: boolean, n = 1): void {
     if (!rotateBody || dir === 0) {
-      this.anchorX = x + rect.anchorX;
-      this.anchorY = y + rect.anchorY;
+      this.anchorX = x + rect.anchorX * n;
+      this.anchorY = y + rect.anchorY * n;
       return;
     }
-    const lx = rect.anchorX - 0.5;
-    const ly = rect.anchorY - 0.5;
+    const h = n * 0.5;
+    const lx = (rect.anchorX - 0.5) * n;
+    const ly = (rect.anchorY - 0.5) * n;
     if (dir === 1) {
-      this.anchorX = x + 0.5 - ly;
-      this.anchorY = y + 0.5 + lx;
+      this.anchorX = x + h - ly;
+      this.anchorY = y + h + lx;
     } else if (dir === 2) {
-      this.anchorX = x + 0.5 - lx;
-      this.anchorY = y + 0.5 - ly;
+      this.anchorX = x + h - lx;
+      this.anchorY = y + h - ly;
     } else {
-      this.anchorX = x + 0.5 + ly;
-      this.anchorY = y + 0.5 - lx;
+      this.anchorX = x + h + ly;
+      this.anchorY = y + h - lx;
     }
   }
 
@@ -937,9 +973,9 @@ export class Renderer {
         const spec = BUILDINGS[kind];
         ctx.drawImage(rect.canvas, rect.sx, rect.sy, rect.sw, rect.sh, x, y, spec.width, spec.height);
         // 고스트·붙여넣기용 벨트 쉐브론
-        if (kind === 'belt' || kind === 'belt_sensor') {
+        if (isBeltShape(kind)) {
           const prevAlpha = ctx.globalAlpha;
-          ctx.strokeStyle = COLORS.beltChevron;
+          ctx.strokeStyle = kind === 'fast_belt' ? COLORS.fastChevron : COLORS.beltChevron;
           ctx.lineWidth = Math.max(px * 1.5, 0.06);
           ctx.globalAlpha = prevAlpha * 0.5;
           ctx.beginPath();
@@ -958,11 +994,12 @@ export class Renderer {
             this.computeAnchor(x, y, dir, rect, rotBody);
             this.drawRotatedOverlay(ov, this.anchorX, this.anchorY, rect.anchorR, active ? t * (kind === 'miner' ? 0.35 : 0.7) : 0);
           }
-        } else if (kind === 'assembler' || kind === 'electric_assembler') {
+        } else if (kind === 'assembler' || kind === 'electric_assembler' || kind === 'advanced_assembler') {
           const ov = atlas.overlayRect(kind === 'assembler' ? 'gear_assembler' : 'gear_electric', this.mip);
           if (ov) {
-            this.computeAnchor(x, y, dir, rect, rotBody);
-            this.drawRotatedOverlay(ov, this.anchorX, this.anchorY, rect.anchorR, active ? t * (kind === 'assembler' ? 0.12 : 0.18) : 0);
+            const n = spec.width;
+            this.computeAnchor(x, y, dir, rect, rotBody, n);
+            this.drawRotatedOverlay(ov, this.anchorX, this.anchorY, rect.anchorR * n, active ? t * (kind === 'assembler' ? 0.12 : kind === 'electric_assembler' ? 0.18 : 0.24) : 0);
           }
         } else if (active && (kind === 'furnace' || kind === 'generator')) {
           const ov = atlas.overlayRect(kind === 'furnace' ? 'glow_furnace' : 'glow_generator', this.mip);
@@ -1194,6 +1231,79 @@ export class Renderer {
         ctx.restore();
         break;
       }
+      case 'fast_belt': {
+        ctx.fillStyle = COLORS.beltBase;
+        ctx.fillRect(x + 0.06, y + 0.06, 0.88, 0.88);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(dir * HALF_PI);
+        ctx.fillStyle = COLORS.fastBeltEdge;
+        ctx.fillRect(-0.44, -0.5, 0.08, 1);
+        ctx.fillRect(0.36, -0.5, 0.08, 1);
+        ctx.strokeStyle = COLORS.fastChevron;
+        ctx.lineWidth = Math.max(px * 1.5, 0.06);
+        ctx.globalAlpha *= 0.6;
+        ctx.beginPath();
+        for (let k = 0; k < 2; k++) {
+          const yy = k === 0 ? -0.2 : 0.15;
+          ctx.moveTo(-0.2, yy + 0.1);
+          ctx.lineTo(0, yy - 0.06);
+          ctx.lineTo(0.2, yy + 0.1);
+        }
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'filter_splitter': {
+        ctx.fillStyle = COLORS.beltBase;
+        ctx.fillRect(x + 0.06, y + 0.06, 0.88, 0.88);
+        ctx.save();
+        ctx.translate(x + 0.5, y + 0.5);
+        ctx.rotate(dir * HALF_PI);
+        ctx.fillStyle = COLORS.filterSplitter;
+        ctx.fillRect(-0.34, -0.34, 0.68, 0.68);
+        ctx.strokeStyle = COLORS.filterMesh;
+        ctx.lineWidth = Math.max(px * 1.5, 0.06);
+        ctx.beginPath();
+        // 후면 입력 → 정면(선별)·좌/우(나머지)
+        ctx.moveTo(0, 0.32);
+        ctx.lineTo(0, -0.3);
+        ctx.moveTo(-0.1, -0.2);
+        ctx.lineTo(0, -0.32);
+        ctx.lineTo(0.1, -0.2);
+        ctx.moveTo(-0.3, 0.05);
+        ctx.lineTo(0.3, 0.05);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(0, 0.05, 0.13, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+        break;
+      }
+      case 'advanced_assembler': {
+        ctx.fillStyle = COLORS.advAssembler;
+        ctx.fillRect(x + 0.08, y + 0.08, 1.84, 1.84);
+        ctx.strokeStyle = COLORS.advAssemblerGear;
+        ctx.lineWidth = Math.max(px * 1.5, 0.05);
+        ctx.strokeRect(x + 0.2, y + 0.2, 1.6, 1.6);
+        ctx.save();
+        ctx.translate(x + 1, y + 1);
+        ctx.rotate(active ? t * 0.24 : 0);
+        ctx.fillStyle = COLORS.advAssemblerGear;
+        for (let k = 0; k < 10; k++) {
+          ctx.rotate(Math.PI / 5);
+          ctx.fillRect(-0.06, -0.56, 0.12, 0.18);
+        }
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = COLORS.advAssembler;
+        ctx.beginPath();
+        ctx.arc(0, 0, 0.15, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+        break;
+      }
       case 'hub': {
         ctx.fillStyle = COLORS.hub;
         ctx.fillRect(x + 0.06, y + 0.06, 1.88, 1.88);
@@ -1272,6 +1382,23 @@ export class Renderer {
         break;
       }
     }
+  }
+
+  /** 출력 방향 화살표: 1×1은 타일 중앙, 다중 타일 설비는 출력 포트 쪽 점유 칸(앞-왼쪽)에 표시 */
+  private drawOutputArrow(kind: BuildingKind, x: number, y: number, dir: Direction, px: number): void {
+    if (BUILDINGS[kind].width === 1) {
+      this.drawArrow(x, y, dir, px);
+      return;
+    }
+    const p = this.port;
+    // outputPort는 종류·좌표·방향만 읽는다(고스트는 미배치 상태)
+    const probe = this.portProbe;
+    probe.kind = kind;
+    probe.x = x;
+    probe.y = y;
+    probe.dir = dir;
+    outputPort(probe, p);
+    this.drawArrow(p.fromX, p.fromY, dir, px);
   }
 
   private drawArrow(x: number, y: number, dir: Direction, px: number): void {

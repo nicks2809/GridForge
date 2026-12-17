@@ -79,7 +79,7 @@ export function machineAccept(b: BuildingEntity, item: ItemId): boolean {
     add(b.input, item, 1);
     return true;
   }
-  if (b.kind === 'assembler' || b.kind === 'electric_assembler') {
+  if (b.kind === 'assembler' || b.kind === 'electric_assembler' || b.kind === 'advanced_assembler') {
     const recipe = recipeOf(b);
     if (!recipe || recipe.inputs[item] === undefined) return false;
     if (count(b.input, item) >= MACHINE_INPUT_CAP) return false;
@@ -318,7 +318,7 @@ export function machineStatus(world: WorldState, b: BuildingEntity, satisfaction
     if (b.kind === 'electric_miner' && satisfaction <= 0) return MachineStatus.NO_POWER;
     return MachineStatus.WORKING;
   }
-  if (b.kind !== 'furnace' && b.kind !== 'assembler' && b.kind !== 'electric_assembler') return MachineStatus.WORKING;
+  if (b.kind !== 'furnace' && b.kind !== 'assembler' && b.kind !== 'electric_assembler' && b.kind !== 'advanced_assembler') return MachineStatus.WORKING;
   if (isSignalOff(world, b)) return MachineStatus.DISABLED;
   const recipe = recipeOf(b);
   if (!recipe) return b.kind === 'furnace' ? MachineStatus.INPUT_STARVED : MachineStatus.NO_RECIPE;
@@ -334,7 +334,7 @@ export function machineStatus(world: WorldState, b: BuildingEntity, satisfaction
     if (blocked) return MachineStatus.OUTPUT_BLOCKED;
     if (starved) return MachineStatus.INPUT_STARVED;
   }
-  if (b.kind === 'electric_assembler' && satisfaction <= 0) return MachineStatus.NO_POWER;
+  if ((b.kind === 'electric_assembler' || b.kind === 'advanced_assembler') && satisfaction <= 0) return MachineStatus.NO_POWER;
   if (b.kind === 'furnace' && b.fuelTicks <= 0 && count(b.input, 'coal') <= 0) return MachineStatus.NO_FUEL;
   return MachineStatus.WORKING;
 }

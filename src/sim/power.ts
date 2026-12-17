@@ -35,7 +35,7 @@ export interface PowerStats {
  * 전력 시스템(헤드리스, 결정론).
  *
  * - 전신주끼리 유클리드 거리 POLE_WIRE_RANGE 이내면 연결(유니온-파인드, 루트 = 최소 id).
- * - 발전기/소비 설비는 Chebyshev 반경 POLE_SUPPLY_RADIUS 안의 전신주 중 최소 id 전신주의 망에 귀속.
+ * - 발전기/소비 설비는 Chebyshev 반경 POLE_SUPPLY_RADIUS 안의 전신주 중 최소 id 전신주의 망에 귀속(다중 타일 설비는 점유 칸 중 하나라도 영역 안이면 연결).
  * - 망 구조는 파생 상태로 세이브하지 않으며, 배치/철거 시 dirty 처리 후 다음 정산에서 재구성한다.
  */
 export class PowerSystem {
@@ -181,8 +181,10 @@ export class PowerSystem {
       const isGen = b.kind === 'generator';
       if (!isGen && !isPowerConsumer(b.kind)) continue;
       let best: BuildingEntity | null = null;
-      for (let dy = -sr; dy <= sr; dy++) {
-        for (let dx = -sr; dx <= sr; dx++) {
+      // 다중 타일 설비: 점유 칸 중 하나라도 공급 영역 안이면 연결
+      const spec = BUILDINGS[b.kind];
+      for (let dy = -sr; dy <= sr + spec.height - 1; dy++) {
+        for (let dx = -sr; dx <= sr + spec.width - 1; dx++) {
           const p = this.poleAt(b.x + dx, b.y + dy);
           if (p && (best === null || p.id < best.id)) best = p;
         }

@@ -31,10 +31,20 @@ export interface TileCoord {
 }
 
 export type ResourceType = 'iron_ore' | 'copper_ore' | 'coal';
-export type ItemId = ResourceType | 'iron_plate' | 'copper_plate' | 'gear' | 'copper_cable' | 'circuit';
+export type ItemId =
+  | ResourceType
+  | 'iron_plate'
+  | 'copper_plate'
+  | 'gear'
+  | 'copper_cable'
+  | 'circuit'
+  | 'advanced_circuit'
+  | 'grid_core';
 export type BuildingKind =
   | 'belt'
+  | 'fast_belt'
   | 'splitter'
+  | 'filter_splitter'
   | 'tunnel_in'
   | 'tunnel_out'
   | 'miner'
@@ -42,6 +52,7 @@ export type BuildingKind =
   | 'furnace'
   | 'assembler'
   | 'electric_assembler'
+  | 'advanced_assembler'
   | 'chest'
   | 'generator'
   | 'pole'
@@ -52,11 +63,11 @@ export type BuildingKind =
   | 'provider_chest'
   | 'requester_chest'
   | 'hub';
-export type RecipeId = 'smelt_iron' | 'smelt_copper' | 'gear' | 'copper_cable' | 'circuit';
+export type RecipeId = 'smelt_iron' | 'smelt_copper' | 'gear' | 'copper_cable' | 'circuit' | 'advanced_circuit' | 'grid_core';
 /** 레시피를 보유하는 생산 설비 종류 */
-export type MachineKind = 'furnace' | 'assembler' | 'electric_assembler';
-/** 레시피가 속하는 설비 계열(전기 조립기는 조립기 레시피를 공유) */
-export type RecipeClass = 'furnace' | 'assembler';
+export type MachineKind = 'furnace' | 'assembler' | 'electric_assembler' | 'advanced_assembler';
+/** 레시피가 속하는 설비 계열(전기 조립기는 조립기 레시피를, 고급 조립기는 조립기 + 고급 레시피를 사용) */
+export type RecipeClass = 'furnace' | 'assembler' | 'advanced';
 
 export type ItemStacks = Partial<Record<ItemId, number>>;
 
@@ -105,7 +116,7 @@ export interface BuildingEntity {
   inputCursor: Direction;
   /** 채굴기/생산 설비 연속 비가동 틱(병목 표시용, 상한 IDLE_TICKS_CAP) */
   idleTicks: number;
-  /** 벨트 센서 감지 아이템 / 재고 센서 집계 아이템 / 요청 상자 요청 아이템(null = 전체/미지정) */
+  /** 벨트 센서 감지 아이템 / 재고 센서 집계 아이템 / 요청 상자 요청 아이템 / 필터 분배기 선별 아이템(null = 전체/미지정) */
   filter: ItemId | null;
   /** 조건 게이트 비교 상수 / 요청 상자 요청 수량 */
   amount: number;
@@ -128,7 +139,16 @@ export interface HubStats {
   historyIndex: number;
 }
 
-export type ResearchId = 'logistics' | 'electronics' | 'electricity' | 'automation' | 'circuit_network' | 'robotics';
+export type ResearchId =
+  | 'logistics'
+  | 'electronics'
+  | 'electricity'
+  | 'automation'
+  | 'circuit_network'
+  | 'robotics'
+  | 'fast_logistics'
+  | 'advanced_assembly'
+  | 'core_project';
 
 /** 맵 생성 프리셋(매장량 배율·추가 패치 밀도) */
 export type MapPresetId = 'standard' | 'rich' | 'sparse';
@@ -148,7 +168,13 @@ export type GoalId =
   | 'drone_deliveries'
   | 'explorer'
   | 'circuits_500'
-  | 'power_grid';
+  | 'power_grid'
+  | 'fast_logistics'
+  | 'advanced_assembly'
+  | 'advanced_factory'
+  | 'advanced_circuits_100'
+  | 'core_project'
+  | 'grid_core_25';
 
 export interface GoalState {
   /** 달성한 목표와 달성 tick(달성 순서) */
@@ -314,6 +340,11 @@ export interface SaveSnapshotV5 extends Omit<SaveSnapshotV4, 'schemaVersion'> {
   preset: MapPresetId;
   goals: GoalState;
   droneDeliveries: number;
+}
+
+/** v6: 7주차 아이템(고급 회로·그리드 코어) 통계·재고 항목 포함, 신규 건물 종류(고속 벨트·필터 분배기·2×2 고급 조립기) */
+export interface SaveSnapshotV6 extends Omit<SaveSnapshotV5, 'schemaVersion'> {
+  schemaVersion: 6;
 }
 
 export type PlaceResult = { ok: true; id: number } | { ok: false; reason: string };

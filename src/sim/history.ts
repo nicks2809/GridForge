@@ -1,4 +1,4 @@
-import { BUILDINGS, isMachineKind } from './registry';
+import { BUILDINGS, isInPlaceReplace, isMachineKind } from './registry';
 import { planPaste } from './blueprint';
 import type { Blueprint } from './blueprint';
 import type { SimulationEngine } from './engine';
@@ -117,7 +117,7 @@ export class CommandHistory {
 
   place(kind: BuildingKind, x: number, y: number, dir: Direction): PlaceResult {
     const existing = this.engine.getBuildingAt(x, y);
-    const prevDir = existing && existing.kind === 'belt' && kind === 'belt' ? existing.dir : null;
+    const prevDir = existing && isInPlaceReplace(existing.kind, kind) ? existing.dir : null;
     const r = this.engine.place(kind, x, y, dir);
     if (!r.ok) return r;
     if (prevDir !== null && prevDir === dir) return r; // 변화 없음
@@ -215,7 +215,7 @@ export class CommandHistory {
       case 'place': {
         const b = this.buildingIs(r.x, r.y, r.id);
         if (!b) return false;
-        if (r.prevDir !== null) return eng.place('belt', r.x, r.y, r.prevDir).ok;
+        if (r.prevDir !== null) return eng.place(r.kind, r.x, r.y, r.prevDir).ok;
         return eng.remove(r.x, r.y);
       }
       case 'remove': {
@@ -245,7 +245,7 @@ export class CommandHistory {
       case 'place': {
         if (r.prevDir !== null) {
           if (!this.buildingIs(r.x, r.y, r.id)) return false;
-          return eng.place('belt', r.x, r.y, r.dir).ok;
+          return eng.place(r.kind, r.x, r.y, r.dir).ok;
         }
         const res = eng.place(r.kind, r.x, r.y, r.dir);
         if (!res.ok) return false;

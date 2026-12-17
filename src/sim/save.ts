@@ -5,7 +5,6 @@ import {
   DRONE_ENERGY_MAX,
   GATE_CONST_MAX,
   ITEM_IDS,
-  RECIPES,
   RESEARCH,
   RESEARCH_IDS,
   RESOURCE_BY_CODE,
@@ -17,12 +16,11 @@ import {
   isGateOp,
   isGoalId,
   isItemId,
-  isMachineKind,
   isMapPresetId,
   isMinerKind,
+  isRecipeAllowed,
   isRecipeId,
   isResearchId,
-  recipeClassOf,
 } from './registry';
 import { createEmptyStats, generateResources, stampOccupancy } from './worldGen';
 import { createResearchState } from './research';
@@ -41,11 +39,11 @@ import type {
   ResearchId,
   ResearchState,
   ResourceType,
-  SaveSnapshotV5,
+  SaveSnapshotV6,
   WorldState,
 } from './types';
 
-export const SAVE_SCHEMA_VERSION = 5;
+export const SAVE_SCHEMA_VERSION = 6;
 const MAX_MAP_SIZE = 256;
 const MAX_EXPLORATIONS = 1000;
 
@@ -111,7 +109,7 @@ function cloneResearch(r: ResearchState): ResearchState {
 }
 
 /** 월드 상태를 JSON 직렬화 가능한 스냅샷으로 변환(자원 지형은 시드 + 탐사 기록으로 재생성, 전력망·신호망은 파생 상태). */
-export function serializeWorld(world: WorldState): SaveSnapshotV5 {
+export function serializeWorld(world: WorldState): SaveSnapshotV6 {
   const wires: number[] = [];
   const mined: Array<[number, number]> = [];
   const n = world.width * world.height;
@@ -121,7 +119,7 @@ export function serializeWorld(world: WorldState): SaveSnapshotV5 {
     if (m > 0) mined.push([i, m]);
   }
   return {
-    schemaVersion: 5,
+    schemaVersion: 6,
     seed: world.seed,
     width: world.width,
     height: world.height,
@@ -230,6 +228,43 @@ export function migrateV4toV5(data: Record<string, unknown>): Record<string, unk
   return { ...data, schemaVersion: 5, preset: 'standard', goals: { completed: [] }, droneDeliveries: 0 };
 }
 
+/** v6에서 추가된 아이템(마이그레이션 시 통계·재고 보충 대상) */
+const V6_NEW_ITEM_IDS: readonly ItemId[] = ['advanced_circuit', 'grid_core'];
+
+/**
+ * v5 → v6 마이그레이션(순수 함수, 입력 비변경).
+ * - 통계(`delivered`·`buckets`·`history`)와 허브 재고에 v6 신규 아이템(고급 회로·그리드 코어)을 0으로 보충한다.
+ *   v1~v4 체인은 현재 `ITEM_IDS` 기준으로 이미 보충하므로 누락된 항목만 채운다(멱등).
+ * - 건물·연구·목표 필드 변경 없음(신규 건물·연구·목표는 v5 데이터에 없음).
+ * 구조 검증은 하지 않는다(후속 v6 검증이 담당).
+ */
+export function migrateV5toV6(data: Record<string, unknown>): Record<string, unknown> {
+  let stats = data.stats;
+  if (isRecord(stats)) {
+    const s = stats;
+    const fill = (key: 'delivered' | 'buckets' | 'history', make: () => unknown): Record<string, unknown> | unknown => {
+      const src = s[key];
+      if (!isRecord(src)) return src;
+      const out: Record<string, unknown> = { ...src };
+      for (const id of V6_NEW_ITEM_IDS) if (!(id in out)) out[id] = make();
+      return out;
+    };
+    stats = {
+      ...s,
+      delivered: fill('delivered', () => 0),
+      buckets: fill('buckets', () => new Array<number>(STATS_BUCKET_COUNT).fill(0)),
+      history: fill('history', () => new Array<number>(STATS_HISTORY_COUNT).fill(0)),
+    };
+  }
+  let inventory = data.inventory;
+  if (isRecord(inventory)) {
+    const inv: Record<string, unknown> = { ...inventory };
+    for (const id of V6_NEW_ITEM_IDS) if (!(id in inv)) inv[id] = 0;
+    inventory = inv;
+  }
+  return { ...data, schemaVersion: 6, stats, inventory };
+}
+
 function parseStacks(v: unknown, path: string): ItemStacks | string {
   if (!isRecord(v)) return `${path}: 객체가 아닙니다.`;
   const out: ItemStacks = {};
@@ -256,7 +291,7 @@ function parseBuilding(v: unknown, idx: number): BuildingEntity | string {
   if (typeof output === 'string') return output;
   if (!isNonNegInt(v.fuelTicks)) return `${p}.fuelTicks가 유효하지 않습니다.`;
   if (v.recipe !== null && !isRecipeId(v.recipe)) return `${p}.recipe가 유효하지 않습니다.`;
-  if (v.recipe !== null && (!isMachineKind(v.kind) || RECIPES[v.recipe].machine !== recipeClassOf(v.kind))) {
+  if (v.recipe !== null && !isRecipeAllowed(v.kind, v.recipe)) {
     return `${p}.recipe가 건물 종류와 맞지 않습니다.`;
   }
   if (v.splitterToggle !== 0 && v.splitterToggle !== 1) return `${p}.splitterToggle이 유효하지 않습니다.`;
@@ -374,7 +409,7 @@ function parseResearch(v: unknown): ResearchState | string {
 }
 
 /**
- * 손상 방어 역직렬화. v1 → v2 → v3 → v4 → v5 순으로 마이그레이션 후 v5 규칙으로 검증한다.
+ * 손상 방어 역직렬화. v1 → v2 → v3 → v4 → v5 → v6 순으로 마이그레이션 후 v6 규칙으로 검증한다.
  * 스키마 버전, 좌표 범위, 레지스트리 ID, 점유 충돌, 허브 유일성, 채굴기 자원 위치, 재고·연구 상태를 검증하며
  * 실패 시 예외 대신 오류 메시지를 반환한다.
  */
@@ -386,6 +421,7 @@ export function deserializeWorld(raw: unknown): LoadResult {
   if (data.schemaVersion === 2) data = migrateV2toV3(data);
   if (data.schemaVersion === 3) data = migrateV3toV4(data);
   if (data.schemaVersion === 4) data = migrateV4toV5(data);
+  if (data.schemaVersion === 5) data = migrateV5toV6(data);
   if (data.schemaVersion !== SAVE_SCHEMA_VERSION) return fail(`지원하지 않는 schemaVersion: ${String(raw.schemaVersion)}`);
   if (!isNonNegInt(data.seed) || data.seed > 0xffffffff) return fail('seed가 유효하지 않습니다.');
   const { width, height } = data;

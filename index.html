@@ -3,19 +3,28 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="GridForge - 2D 공장 자동화 시뮬레이터" />
-    <title>GridForge</title>
-    <link
-      rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231f5e57'/%3E%3Cpath d='M3 8h10M8 3v10' stroke='%23d6b13a' stroke-width='2'/%3E%3C/svg%3E"
-    />
+    <meta name="description" content="GridForge - 브라우저에서 즐기는 결정론적 2D 공장 자동화 시뮬레이터(벨트·전력망·신호 회로·물류 드론·연구 트리)" />
+    <meta name="theme-color" content="#0d1015" />
+    <title>GridForge — 2D 공장 자동화 시뮬레이터</title>
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="GridForge — 2D 공장 자동화 시뮬레이터" />
+    <meta property="og:description" content="벨트·전력망·신호 회로·물류 드론·연구 트리를 갖춘 브라우저 공장 자동화 게임. 설치 없이 바로 플레이." />
+    <meta property="og:url" content="https://nicks2809.github.io/GridForge/" />
+    <meta property="og:image" content="https://nicks2809.github.io/GridForge/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content="https://nicks2809.github.io/GridForge/og-image.png" />
   </head>
   <body>
     <div id="app">
       <canvas id="game" aria-label="GridForge 월드"></canvas>
 
       <header id="topbar">
-        <div class="brand">GridForge <span class="ver">W6</span> <span id="mode-badge" class="mode-badge"></span></div>
+        <div class="brand">GridForge <span class="ver">v1.0</span> <span id="mode-badge" class="mode-badge"></span></div>
         <div class="group">
           <button id="btn-pause" class="btn" title="일시정지 (Space)">⏸ 일시정지</button>
           <div id="speed-group" class="seg"></div>
@@ -98,7 +107,7 @@
       <canvas id="minimap" aria-label="미니맵(클릭으로 이동)"></canvas>
 
       <div id="help">
-        좌클릭 배치/선택 · 드래그 연속 배치 · 우클릭 철거 · 1~9/G/P 건물 · L 신호선 · E 센서 · T 게이트 · K 재고 센서 · U/I/O 드론 · X 철거 · B 청사진 ·
+        좌클릭 배치/선택 · 드래그 연속 배치 · 우클릭 철거 · 0~9/G/P 건물 · F 고속 벨트 · J 필터 분배 · L 신호선 · E 센서 · T 게이트 · K 재고 센서 · U/I/O 드론 · X 철거 · B 청사진 ·
         R 회전 · Q 스포이드 · Ctrl+Z/Y · H 병목 · V 그래픽 · M 소리 · Esc 취소 · Space 일시정지 · -/= 배속 · WASD 이동 · 휠 확대 · 휠클릭/Alt+드래그 팬
       </div>
       <div id="toast" role="status" aria-live="polite"></div>

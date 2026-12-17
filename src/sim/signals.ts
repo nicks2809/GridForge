@@ -1,4 +1,4 @@
-import { isChestKind, isControllable } from './registry';
+import { BUILDINGS, isChestKind, isControllable } from './registry';
 import { DX, DY, rotateCCW, rotateCW } from './types';
 import type { BuildingEntity, GateOp, ItemId, WorldState } from './types';
 
@@ -13,7 +13,7 @@ const WIRED = -2;
  * - 네트워크 값 = 소스 출력의 합. 소스: 벨트 센서(필터 일치 아이템 보유 시 1), 조건 게이트(저장된 `signal`).
  * - 게이트는 이번 틱 네트워크 값으로 새 출력을 계산해 `signal`에 저장한다 → 다음 틱 네트워크 값에 반영(1틱 지연).
  *   따라서 순환 회로도 평가 순서와 무관하게 결정론적이며, 세이브/로드 후에도 동일하게 진행한다.
- * - 제어(`control`)가 설정된 건물은 자기 칸 네트워크 값으로 이번 틱 가동 여부가 정해진다(`world.signalOff`).
+ * - 제어(`control`)가 설정된 건물은 자기 칸(다중 타일 = 점유 칸들의 서로 다른 네트워크 합) 값으로 이번 틱 가동 여부가 정해진다(`world.signalOff`, 원점 칸에 기록).
  * - 네트워크 구조는 파생 상태(세이브 미포함). 신호선·건물 배치/철거·설정 변경 시 dirty → 다음 평가에서 재구성.
  */
 export class SignalSystem {
@@ -141,6 +141,34 @@ export class SignalSystem {
     return this.netOfTile[y * w.width + x]!;
   }
 
+  /**
+   * 제어 건물이 읽는 값: 점유 칸들의 서로 다른 네트워크 값 합(1×1 = 자기 칸 네트워크).
+   * 다중 타일 설비는 회전·청사진 회전과 무관하게 어느 칸의 신호선으로도 제어된다(최대 4개 네트워크, 할당 없음).
+   */
+  private controlValue(b: BuildingEntity): number {
+    const values = this.values;
+    const spec = BUILDINGS[b.kind];
+    if (spec.width === 1 && spec.height === 1) {
+      const net = this.netAtIdx(b.x, b.y);
+      return net >= 0 ? values[net]! : 0;
+    }
+    let n0 = -1;
+    let n1 = -1;
+    let n2 = -1;
+    let sum = 0;
+    for (let dy = 0; dy < spec.height; dy++) {
+      for (let dx = 0; dx < spec.width; dx++) {
+        const net = this.netAtIdx(b.x + dx, b.y + dy);
+        if (net < 0 || net === n0 || net === n1 || net === n2) continue;
+        if (n0 < 0) n0 = net;
+        else if (n1 < 0) n1 = net;
+        else n2 = net;
+        sum += values[net]!;
+      }
+    }
+    return sum;
+  }
+
   /** 틱 단계: 네트워크 값 산출 → 제어 대상 정지 여부 확정 → 게이트 출력 갱신(다음 틱 반영) */
   evaluate(): void {
     this.ensureBuilt();
@@ -172,8 +200,7 @@ export class SignalSystem {
     }
     for (let i = 0; i < this.controlled.length; i++) {
       const b = this.controlled[i]!;
-      const net = this.netAtIdx(b.x, b.y);
-      const v = net >= 0 ? values[net]! : 0;
+      const v = this.controlValue(b);
       const run = b.control === 1 ? v > 0 : v === 0;
       if (!run) {
         const idx = b.y * w.width + b.x;

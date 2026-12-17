@@ -23,6 +23,8 @@ export const MAP_HEIGHT = 64;
 
 /** 벨트 이동 속도(타일/틱): 8틱에 1타일 = 분당 150개 */
 export const BELT_SPEED = 1 / 8;
+/** 고속 벨트 이동 속도(타일/틱): 4틱에 1타일 = 분당 300개 */
+export const FAST_BELT_SPEED = 1 / 4;
 /** 채굴기 채굴 주기(틱): 분당 60개 */
 export const MINER_INTERVAL = 20;
 export const MINER_OUTPUT_CAP = 1;
@@ -94,7 +96,7 @@ export interface ItemSpec {
   id: ItemId;
   name: string;
   color: string;
-  shape: 'ore' | 'plate' | 'gear' | 'cable' | 'circuit';
+  shape: 'ore' | 'plate' | 'gear' | 'cable' | 'circuit' | 'core';
 }
 
 export const ITEM_IDS: readonly ItemId[] = [
@@ -106,6 +108,8 @@ export const ITEM_IDS: readonly ItemId[] = [
   'gear',
   'copper_cable',
   'circuit',
+  'advanced_circuit',
+  'grid_core',
 ];
 
 export const ITEMS: Readonly<Record<ItemId, ItemSpec>> = {
@@ -117,6 +121,8 @@ export const ITEMS: Readonly<Record<ItemId, ItemSpec>> = {
   gear: { id: 'gear', name: '톱니바퀴', color: '#a9b4be', shape: 'gear' },
   copper_cable: { id: 'copper_cable', name: '구리선', color: '#e8913f', shape: 'cable' },
   circuit: { id: 'circuit', name: '회로', color: '#4caf6a', shape: 'circuit' },
+  advanced_circuit: { id: 'advanced_circuit', name: '고급 회로', color: '#6a5be0', shape: 'circuit' },
+  grid_core: { id: 'grid_core', name: '그리드 코어', color: '#3fe0c8', shape: 'core' },
 };
 
 export function isItemId(v: unknown): v is ItemId {
@@ -180,22 +186,52 @@ export const RECIPES: Readonly<Record<RecipeId, RecipeSpec>> = {
     outputs: { circuit: 1 },
     ticks: 60,
   },
+  advanced_circuit: {
+    id: 'advanced_circuit',
+    name: '고급 회로 조립',
+    machine: 'advanced',
+    inputs: { iron_plate: 2, copper_cable: 4, circuit: 2 },
+    outputs: { advanced_circuit: 1 },
+    ticks: 120,
+  },
+  grid_core: {
+    id: 'grid_core',
+    name: '그리드 코어 조립',
+    machine: 'advanced',
+    inputs: { gear: 6, circuit: 4, advanced_circuit: 2 },
+    outputs: { grid_core: 1 },
+    ticks: 200,
+  },
 };
 
-export const RECIPE_IDS: readonly RecipeId[] = ['smelt_iron', 'smelt_copper', 'gear', 'copper_cable', 'circuit'];
+export const RECIPE_IDS: readonly RecipeId[] = ['smelt_iron', 'smelt_copper', 'gear', 'copper_cable', 'circuit', 'advanced_circuit', 'grid_core'];
 
 export function isRecipeId(v: unknown): v is RecipeId {
   return typeof v === 'string' && Object.prototype.hasOwnProperty.call(RECIPES, v);
 }
 
-/** 설비 종류 → 레시피 계열(전기 조립기는 조립기 레시피 공유) */
+/** 설비 종류 → 기본 레시피 계열(전기 조립기·고급 조립기는 조립기 레시피 공유) */
 export function recipeClassOf(kind: MachineKind): RecipeClass {
   return kind === 'furnace' ? 'furnace' : 'assembler';
 }
 
+const FURNACE_CLASSES: readonly RecipeClass[] = ['furnace'];
+const ASSEMBLER_CLASSES: readonly RecipeClass[] = ['assembler'];
+const ADVANCED_CLASSES: readonly RecipeClass[] = ['assembler', 'advanced'];
+
+/** 설비가 실행할 수 있는 레시피 계열 목록(고급 조립기 = 조립기 + 고급) */
+export function recipeClassesOf(kind: MachineKind): readonly RecipeClass[] {
+  return kind === 'furnace' ? FURNACE_CLASSES : kind === 'advanced_assembler' ? ADVANCED_CLASSES : ASSEMBLER_CLASSES;
+}
+
+/** 레시피가 설비 종류에서 실행 가능한지(엔진·세이브·청사진 공용 규칙) */
+export function isRecipeAllowed(kind: BuildingKind, recipe: RecipeId): boolean {
+  return isMachineKind(kind) && recipeClassesOf(kind).includes(RECIPES[recipe].machine);
+}
+
 export function recipesFor(machine: MachineKind): RecipeSpec[] {
-  const cls = recipeClassOf(machine);
-  return RECIPE_IDS.map((id) => RECIPES[id]).filter((r) => r.machine === cls);
+  const classes = recipeClassesOf(machine);
+  return RECIPE_IDS.map((id) => RECIPES[id]).filter((r) => classes.includes(r.machine));
 }
 
 export interface BuildingSpec {
@@ -229,6 +265,19 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     powerSupply: 0,
     speed: 1,
   },
+  fast_belt: {
+    kind: 'fast_belt',
+    name: '고속 벨트',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '일반 벨트의 2배 속도(분당 300개)로 운송합니다. 입출력 규칙은 벨트와 같습니다.',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 2,
+  },
   splitter: {
     kind: 'splitter',
     name: '분배기',
@@ -238,6 +287,19 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     removable: true,
     rotatable: true,
     description: '뒤쪽 입력을 좌/우로 번갈아 분배합니다(한쪽이 막히면 다른 쪽).',
+    powerDemand: 0,
+    powerSupply: 0,
+    speed: 1,
+  },
+  filter_splitter: {
+    kind: 'filter_splitter',
+    name: '필터 분배기',
+    width: 1,
+    height: 1,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '뒤쪽 입력 중 선별 아이템은 정면으로만, 나머지는 좌/우로 번갈아 보냅니다(미지정 = 일반 분배기).',
     powerDemand: 0,
     powerSupply: 0,
     speed: 1,
@@ -332,6 +394,19 @@ export const BUILDINGS: Readonly<Record<BuildingKind, BuildingSpec>> = {
     powerDemand: 6,
     powerSupply: 0,
     speed: 1.5,
+  },
+  advanced_assembler: {
+    kind: 'advanced_assembler',
+    name: '고급 조립기',
+    width: 2,
+    height: 2,
+    placeable: true,
+    removable: true,
+    rotatable: true,
+    description: '2×2 대형 설비. 전력(12)을 소비해 2배 속도로 조립하며 고급 레시피를 실행합니다. 둘레 8칸에서 입력, 정면 앞-왼쪽 포트로 출력.',
+    powerDemand: 12,
+    powerSupply: 0,
+    speed: 2,
   },
   chest: {
     kind: 'chest',
@@ -470,7 +545,7 @@ export function isBuildingKind(v: unknown): v is BuildingKind {
 }
 
 export function isMachineKind(kind: BuildingKind): kind is MachineKind {
-  return kind === 'furnace' || kind === 'assembler' || kind === 'electric_assembler';
+  return kind === 'furnace' || kind === 'assembler' || kind === 'electric_assembler' || kind === 'advanced_assembler';
 }
 
 export function isMinerKind(kind: BuildingKind): boolean {
@@ -479,12 +554,35 @@ export function isMinerKind(kind: BuildingKind): boolean {
 
 /** 운송 노드(아이템 1개를 진행도와 함께 운반) */
 export function isTransportKind(kind: BuildingKind): boolean {
-  return kind === 'belt' || kind === 'belt_sensor' || kind === 'splitter' || kind === 'tunnel_in' || kind === 'tunnel_out';
+  return (
+    kind === 'belt' ||
+    kind === 'fast_belt' ||
+    kind === 'belt_sensor' ||
+    kind === 'splitter' ||
+    kind === 'filter_splitter' ||
+    kind === 'tunnel_in' ||
+    kind === 'tunnel_out'
+  );
 }
 
-/** 벨트와 동일한 입출력 규칙을 따르는 운송 노드(벨트·벨트 센서) */
+/** 벨트와 동일한 입출력 규칙을 따르는 운송 노드(벨트·고속 벨트·벨트 센서) */
 export function isBeltLike(kind: BuildingKind): boolean {
-  return kind === 'belt' || kind === 'belt_sensor';
+  return kind === 'belt' || kind === 'fast_belt' || kind === 'belt_sensor';
+}
+
+/** 후면 입력·측면 분배 규칙을 따르는 분배기류 */
+export function isSplitterKind(kind: BuildingKind): boolean {
+  return kind === 'splitter' || kind === 'filter_splitter';
+}
+
+/** 같은 종류 위 배치 시 방향만 교체(무료)하는 건물(벨트·고속 벨트, 이종 간 교체 없음) */
+export function isInPlaceReplace(existing: BuildingKind, kind: BuildingKind): boolean {
+  return existing === kind && (kind === 'belt' || kind === 'fast_belt');
+}
+
+/** 운송 노드의 틱당 진행도 증가량 */
+export function transportSpeedOf(kind: BuildingKind): number {
+  return kind === 'fast_belt' ? FAST_BELT_SPEED : BELT_SPEED;
 }
 
 /** 출력 버퍼에서 정면으로 배출하는 건물 */
@@ -502,9 +600,9 @@ export function isControllable(kind: BuildingKind): boolean {
   return isTransportKind(kind) || isMinerKind(kind) || isMachineKind(kind) || kind === 'chest' || kind === 'requester_chest';
 }
 
-/** 아이템 필터 설정을 가지는 건물(벨트 센서·재고 센서·요청 상자) */
+/** 아이템 필터 설정을 가지는 건물(벨트 센서·재고 센서·요청 상자·필터 분배기) */
 export function hasFilter(kind: BuildingKind): boolean {
-  return kind === 'belt_sensor' || kind === 'chest_sensor' || kind === 'requester_chest';
+  return kind === 'belt_sensor' || kind === 'chest_sensor' || kind === 'requester_chest' || kind === 'filter_splitter';
 }
 
 /** `amount` 설정 상한(요청 상자 = 상자 용량, 조건 게이트 = 비교 상수 상한, 그 외 = -1 설정 불가) */
@@ -561,7 +659,9 @@ export function isPowerConsumer(kind: BuildingKind): boolean {
 /** 배치 가능한 건물 목록(툴바 순서) */
 export const BUILDABLE_KINDS: readonly BuildingKind[] = [
   'belt',
+  'fast_belt',
   'splitter',
+  'filter_splitter',
   'tunnel_in',
   'tunnel_out',
   'chest',
@@ -570,6 +670,7 @@ export const BUILDABLE_KINDS: readonly BuildingKind[] = [
   'assembler',
   'electric_miner',
   'electric_assembler',
+  'advanced_assembler',
   'generator',
   'pole',
   'belt_sensor',
@@ -583,7 +684,9 @@ export const BUILDABLE_KINDS: readonly BuildingKind[] = [
 /** 건설 비용(진행 모드에서 허브 재고 차감, 철거 시 100% 환불) */
 export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
   belt: { iron_plate: 1 },
+  fast_belt: { iron_plate: 1, gear: 1 },
   splitter: { iron_plate: 5, gear: 2 },
+  filter_splitter: { iron_plate: 5, gear: 2, circuit: 2 },
   tunnel_in: { iron_plate: 5, gear: 2 },
   tunnel_out: { iron_plate: 5, gear: 2 },
   chest: { iron_plate: 4 },
@@ -593,6 +696,8 @@ export const BUILD_COSTS: Readonly<Record<BuildingKind, ItemStacks>> = {
   assembler: { iron_plate: 12 },
   electric_miner: { iron_plate: 10, gear: 4, circuit: 3 },
   electric_assembler: { iron_plate: 8, gear: 4, circuit: 4 },
+  // 고급 회로는 고급 조립기로만 생산되므로 비용에 넣지 않는다(소프트락 방지).
+  advanced_assembler: { iron_plate: 30, gear: 15, circuit: 15 },
   generator: { iron_plate: 12, gear: 6 },
   pole: { iron_plate: 2, copper_cable: 2 },
   belt_sensor: { iron_plate: 2, circuit: 1 },
@@ -625,7 +730,17 @@ export interface ResearchSpec {
 }
 
 /** 위상 정렬 순서(선행 연구가 항상 앞) */
-export const RESEARCH_IDS: readonly ResearchId[] = ['logistics', 'electronics', 'electricity', 'automation', 'circuit_network', 'robotics'];
+export const RESEARCH_IDS: readonly ResearchId[] = [
+  'logistics',
+  'electronics',
+  'electricity',
+  'automation',
+  'circuit_network',
+  'robotics',
+  'fast_logistics',
+  'advanced_assembly',
+  'core_project',
+];
 
 export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
   logistics: {
@@ -681,6 +796,33 @@ export const RESEARCH: Readonly<Record<ResearchId, ResearchSpec>> = {
     requires: ['automation', 'circuit_network'],
     unlocksBuildings: ['drone_port', 'provider_chest', 'requester_chest'],
     unlocksRecipes: [],
+  },
+  fast_logistics: {
+    id: 'fast_logistics',
+    name: '고속 물류',
+    description: '고속 벨트(2배속)와 필터 분배기(아이템 선별)를 해금합니다.',
+    cost: { iron_plate: 60, gear: 40, circuit: 30 },
+    requires: ['logistics', 'automation'],
+    unlocksBuildings: ['fast_belt', 'filter_splitter'],
+    unlocksRecipes: [],
+  },
+  advanced_assembly: {
+    id: 'advanced_assembly',
+    name: '고급 조립',
+    description: '2×2 고급 조립기와 고급 회로 레시피를 해금합니다.',
+    cost: { copper_cable: 60, gear: 40, circuit: 60 },
+    requires: ['automation', 'circuit_network'],
+    unlocksBuildings: ['advanced_assembler'],
+    unlocksRecipes: ['advanced_circuit'],
+  },
+  core_project: {
+    id: 'core_project',
+    name: '그리드 코어 프로젝트',
+    description: '최종 연구. 그리드 코어 레시피를 해금합니다.',
+    cost: { gear: 50, circuit: 100, advanced_circuit: 50 },
+    requires: ['fast_logistics', 'advanced_assembly', 'robotics'],
+    unlocksBuildings: [],
+    unlocksRecipes: ['grid_core'],
   },
 };
 
@@ -750,7 +892,7 @@ export interface GoalSpec {
 /** 목표 평가 주기(틱) */
 export const GOAL_CHECK_INTERVAL = 20;
 
-export const GOAL_STAGE_NAMES: readonly string[] = ['', '기초 생산', '전자공학과 전력', '자동화', '물류 네트워크', '대규모 공장'];
+export const GOAL_STAGE_NAMES: readonly string[] = ['', '기초 생산', '전자공학과 전력', '자동화', '물류 네트워크', '대규모 공장', '정식 가동'];
 
 export const GOALS: readonly GoalSpec[] = [
   { id: 'first_plates', stage: 1, name: '첫 철판', description: '허브에 철판 100개 납품', condition: { type: 'deliver', item: 'iron_plate', amount: 100 } },
@@ -767,6 +909,12 @@ export const GOALS: readonly GoalSpec[] = [
   { id: 'explorer', stage: 4, name: '탐사가', description: '신규 자원 패치 탐사 1회', condition: { type: 'explore', count: 1 } },
   { id: 'circuits_500', stage: 5, name: '회로 공장', description: '허브에 회로 500개 납품', condition: { type: 'deliver', item: 'circuit', amount: 500 } },
   { id: 'power_grid', stage: 5, name: '발전 단지', description: '전력 공급 96 이상(발전기 8기)으로 설비 가동', condition: { type: 'power', supply: 96 } },
+  { id: 'fast_logistics', stage: 6, name: '고속 물류', description: '연구 「고속 물류」 완료', condition: { type: 'research', id: 'fast_logistics' } },
+  { id: 'advanced_assembly', stage: 6, name: '고급 조립', description: '연구 「고급 조립」 완료', condition: { type: 'research', id: 'advanced_assembly' } },
+  { id: 'advanced_factory', stage: 6, name: '대형 설비', description: '고급 조립기 2기 설치', condition: { type: 'build', kind: 'advanced_assembler', count: 2 } },
+  { id: 'advanced_circuits_100', stage: 6, name: '고급 회로 생산', description: '허브에 고급 회로 100개 납품', condition: { type: 'deliver', item: 'advanced_circuit', amount: 100 } },
+  { id: 'core_project', stage: 6, name: '그리드 코어 프로젝트', description: '최종 연구 「그리드 코어 프로젝트」 완료', condition: { type: 'research', id: 'core_project' } },
+  { id: 'grid_core_25', stage: 6, name: '그리드 포지 완성', description: '허브에 그리드 코어 25개 납품', condition: { type: 'deliver', item: 'grid_core', amount: 25 } },
 ];
 
 export const GOAL_IDS: readonly GoalId[] = GOALS.map((g) => g.id);

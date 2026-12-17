@@ -32,9 +32,10 @@ function makeValidManifest(): Record<string, unknown> {
 }
 
 describe('assets manifest & loader', () => {
-  it('필수 프레임 목록은 모든 건물(19)·아이템(8)·오버레이·텍스처·아이콘·배지를 중복 없이 포함한다', () => {
+  it('필수 프레임 목록은 모든 건물(22)·아이템(10)·오버레이·텍스처·아이콘·배지(6)를 중복 없이 포함한다', () => {
     const unique = new Set(REQUIRED_ATLAS_FRAMES);
     expect(unique.size).toBe(REQUIRED_ATLAS_FRAMES.length);
+    expect(unique.size).toBe(52);
     for (const kind of Object.keys(BUILDINGS) as BuildingKind[]) expect(unique.has(kind)).toBe(true);
     for (const item of ITEM_IDS) expect(unique.has(item)).toBe(true);
     for (const extra of [
@@ -57,6 +58,7 @@ describe('assets manifest & loader', () => {
       'badge_stage3',
       'badge_stage4',
       'badge_stage5',
+      'badge_stage6',
     ]) {
       expect(unique.has(extra)).toBe(true);
     }
@@ -102,6 +104,7 @@ describe('assets manifest & loader', () => {
       'badge_stage3' as const,
       'badge_stage4' as const,
       'badge_stage5' as const,
+      'badge_stage6' as const,
       'drone' as const,
     ];
     for (const id of ids) {
@@ -164,5 +167,12 @@ describe('assets manifest & loader', () => {
     expect(String.fromCharCode(bytes[12]!, bytes[13]!, bytes[14]!, bytes[15]!)).toBe('IHDR');
     expect(view.getUint32(16, false)).toBe(res.manifest.width);
     expect(view.getUint32(20, false)).toBe(res.manifest.height);
+    // 7주차 확장: 1024×1280, 2×2 고급 조립기는 256 블록, 6주차 프레임 좌표는 1024×1024 영역 안에 고정
+    expect([res.manifest.width, res.manifest.height]).toEqual([1024, 1280]);
+    expect(res.manifest.frames.advanced_assembler).toMatchObject({ w: 256, h: 256 });
+    expect(res.manifest.frames.hub).toMatchObject({ x: 0, y: 256, w: 256, h: 256 });
+    for (const k of ['fast_belt', 'filter_splitter', 'advanced_circuit', 'grid_core', 'badge_stage6']) {
+      expect(res.manifest.frames[k]!.y).toBeGreaterThanOrEqual(1024);
+    }
   });
 });

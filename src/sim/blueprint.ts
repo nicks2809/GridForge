@@ -1,13 +1,13 @@
 import {
   BUILDINGS,
-  RECIPES,
   WIRE_COST,
   buildingConfigOf,
   isBuildingKind,
+  isInPlaceReplace,
   isMachineKind,
+  isRecipeAllowed,
   isRecipeId,
   isValidConfig,
-  recipeClassOf,
 } from './registry';
 import { addStacks, buildCostOf } from './economy';
 import { isDirection, rotateCW } from './types';
@@ -16,8 +16,8 @@ import type { BuildingConfig, BuildingKind, Direction, ItemStacks, RecipeId, Wor
 
 /**
  * 청사진: 건물 배치 패턴(상대 좌표)·건물 설정·신호선의 복사/회전/붙여넣기 및 JSON 문자열 공유.
- * 모든 배치 가능 건물은 1×1이므로 회전은 좌표·방향 변환만으로 충분하다(허브는 제외).
- * 게이트 좌/우 입력·재고 센서 정면은 `dir` 기준 상대 의미이므로 회전해도 설정은 그대로 유효하다.
+ * 회전은 점유 영역(다중 타일 설비 포함) 기준 좌표 변환 + 회전 가능 건물 방향 +1이다(허브는 제외).
+ * 게이트 좌/우 입력·재고 센서 정면·필터 분배기 정면/측면·다중 타일 출력 포트는 `dir` 기준 상대 의미이므로 회전해도 설정은 그대로 유효하다.
  */
 
 export interface BlueprintEntry {
@@ -88,6 +88,8 @@ export function captureBlueprint(world: WorldState, ax: number, ay: number, bx: 
     if (b.x < x0 || b.x > x1 || b.y < y0 || b.y > y1) continue;
     picked.push({ kind: b.kind, dx: b.x, dy: b.y, dir: b.dir, recipe: isMachineKind(b.kind) ? b.recipe : null, config: buildingConfigOf(b) });
     extend(b.x, b.y);
+    const spec = BUILDINGS[b.kind];
+    extend(b.x + spec.width - 1, b.y + spec.height - 1);
   }
   for (let y = y0; y <= y1; y++) {
     for (let x = x0; x <= x1; x++) {
@@ -108,11 +110,11 @@ export function captureBlueprint(world: WorldState, ax: number, ay: number, bx: 
   return { width: maxX - minX + 1, height: maxY - minY + 1, entries: picked.sort(byRowCol), wires: wires.sort(byRowCol) };
 }
 
-/** 시계 방향 90° 회전한 새 청사진(입력 비변경). (dx, dy) → (h-1-dy, dx) */
+/** 시계 방향 90° 회전한 새 청사진(입력 비변경). 점유 영역 w×h 건물: (dx, dy) → (H − dy − h, dx), 1×1은 (H−1−dy, dx) */
 export function rotateBlueprint(bp: Blueprint): Blueprint {
   const entries = bp.entries.map((e) => ({
     kind: e.kind,
-    dx: bp.height - 1 - e.dy,
+    dx: bp.height - e.dy - BUILDINGS[e.kind].height,
     dy: e.dx,
     dir: BUILDINGS[e.kind].rotatable ? rotateCW(e.dir) : e.dir,
     recipe: e.recipe,
@@ -204,18 +206,23 @@ export function parseBlueprint(text: string): BlueprintParseResult {
     if (!Array.isArray(t) || t.length !== tupleLen) return fail(`entries[${i}] 형식 오류`);
     const [kind, dx, dy, dir, recipe, cfgRaw] = t as unknown[];
     if (!isBuildingKind(kind) || !BUILDINGS[kind].placeable) return fail(`entries[${i}]: 배치할 수 없는 건물 '${String(kind)}'`);
-    if (!isIntIn(dx, 0, w - 1) || !isIntIn(dy, 0, h - 1)) return fail(`entries[${i}]: 좌표가 범위를 벗어났습니다.`);
+    const spec = BUILDINGS[kind];
+    if (!isIntIn(dx, 0, w - spec.width) || !isIntIn(dy, 0, h - spec.height)) return fail(`entries[${i}]: 좌표가 범위를 벗어났습니다.`);
     if (!isDirection(dir)) return fail(`entries[${i}]: 방향이 유효하지 않습니다.`);
     if (recipe !== null) {
-      if (!isRecipeId(recipe) || !isMachineKind(kind) || RECIPES[recipe].machine !== recipeClassOf(kind)) {
+      if (!isRecipeId(recipe) || !isRecipeAllowed(kind, recipe)) {
         return fail(`entries[${i}]: 레시피가 유효하지 않습니다.`);
       }
     }
     const config = v2 ? parseConfig(cfgRaw, kind) : {};
     if (config === null) return fail(`entries[${i}]: 건물 설정이 유효하지 않습니다.`);
-    const key = dy * BLUEPRINT_MAX_SIZE + dx;
-    if (seen.has(key)) return fail(`entries[${i}]: 같은 칸에 건물이 중복되었습니다.`);
-    seen.add(key);
+    for (let ty = 0; ty < spec.height; ty++) {
+      for (let tx = 0; tx < spec.width; tx++) {
+        const key = (dy + ty) * BLUEPRINT_MAX_SIZE + (dx + tx);
+        if (seen.has(key)) return fail(`entries[${i}]: 같은 칸에 건물이 중복되었습니다.`);
+        seen.add(key);
+      }
+    }
     entries.push({ kind, dx, dy, dir: BUILDINGS[kind].rotatable ? dir : 0, recipe: recipe as RecipeId | null, config });
   }
   const wireSeen = new Set<number>();
@@ -260,7 +267,7 @@ export function planPaste(engine: SimulationEngine, bp: Blueprint, ox: number, o
       continue;
     }
     const existing = engine.getBuildingAt(x, y);
-    if (!(existing && existing.kind === 'belt' && e.kind === 'belt')) addStacks(cost, buildCostOf(e.kind));
+    if (!(existing && isInPlaceReplace(existing.kind, e.kind))) addStacks(cost, buildCostOf(e.kind));
   }
   for (const wv of bp.wires) {
     const x = ox + wv.dx;
