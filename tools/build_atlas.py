@@ -1,11 +1,12 @@
 """
-GridForge 6주차 스프라이트 정규화 및 아틀라스 패킹 도구(오프라인 개발 전용, Python 3 + Pillow + numpy).
+GridForge 스프라이트 정규화 및 아틀라스 패킹 도구(오프라인 개발 전용, Python 3 + Pillow + numpy).
 
 역할:
 1. (--raw-manifest) Nano Banana 3 원본 JPEG(단일 1:1 또는 2×2 시트)를 마젠타(#FF00FF) 가장자리 인식 크로마 키 +
    디스필(또는 풀블리드 텍스처의 이음매 제거 블렌딩)로 처리해 art/sprites/<name>.png(256×256 RGBA)로 저장.
-2. (--from-sprites 또는 정규화 직후) art/sprites/*.png를 고정 1024×1024 아틀라스(public/assets/atlas.png +
+2. (--from-sprites 또는 정규화 직후) art/sprites/*.png를 고정 1024×1280 아틀라스(public/assets/atlas.png +
    public/assets/atlas.json)로 결정론적 패킹하고 가동 오버레이 앵커 좌표를 자동 측정·기록한다.
+   6주차 46프레임(1024×1024 영역)의 좌표는 고정하고, 7주차 프레임은 하단 256px 행(y = 1024)에 추가한다.
 """
 
 from __future__ import annotations
@@ -24,20 +25,23 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SPRITES_DIR = REPO_ROOT / "art" / "sprites"
 OUT_DIR = REPO_ROOT / "public" / "assets"
 
-ATLAS_SIZE = 1024
+ATLAS_WIDTH = 1024
+ATLAS_HEIGHT = 1280
 CELL_SIZE = 128
 SPRITE_NORM_SIZE = 256
 
 # 풀블리드 이음매 없는 타일 텍스처(크로마 키 생략)
 SEAMLESS_TEXTURES = frozenset({"ground", "ore_iron", "ore_copper", "ore_coal"})
 # 상하 타일링 스프라이트(수직 트림 금지)
-VERTICAL_TILE_SPRITES = frozenset({"belt", "belt_sensor"})
+VERTICAL_TILE_SPRITES = frozenset({"belt", "belt_sensor", "fast_belt"})
 # 내부에도 투명 마젠타 구멍이 존재해야 하는 스프라이트(외부 플러드필 외 내부 구멍도 키잉)
-INTERIOR_HOLES_SPRITES = frozenset({"depleted", "drone", "rotor", "gear", "gear_assembler", "gear_electric", "copper_cable", "pole", "icon_remove", "icon_wire"})
+INTERIOR_HOLES_SPRITES = frozenset(
+    {"depleted", "drone", "rotor", "gear", "gear_assembler", "gear_electric", "copper_cable", "pole", "icon_remove", "icon_wire", "advanced_circuit"}
+)
 # 마젠타/보라 계열 색이 전혀 없는 스프라이트(미세 크랙·가장자리 전역 디스필 적용)
 FULL_DESPILL_SPRITES = frozenset({"depleted"})
 
-# 256×256 블록 6종(2×2 타일 또는 대형 텍스처)
+# 256×256 블록 7종(2×2 타일 또는 대형 텍스처)
 BLOCKS_256: list[tuple[str, int, int]] = [
     ("ground", 0, 0),
     ("ore_iron", 256, 0),
@@ -45,6 +49,17 @@ BLOCKS_256: list[tuple[str, int, int]] = [
     ("ore_coal", 768, 0),
     ("hub", 0, 256),
     ("depleted", 256, 256),
+    # 7주차: 2×2 고급 조립기(하단 확장 행)
+    ("advanced_assembler", 0, 1024),
+]
+
+# 7주차 128×128 셀(하단 확장 행 y = 1024..1279, x = 256..1023 의 6×2 = 12칸 중 앞에서부터 사용)
+CELLS_128_W7: list[str] = [
+    "fast_belt",
+    "filter_splitter",
+    "advanced_circuit",
+    "grid_core",
+    "badge_stage6",
 ]
 
 # 128×128 셀 40종 (행 2~3의 우측 8칸 + 행 4~7의 32칸 = 정확히 40칸 -> 1024×1024 100% 패킹)
@@ -105,6 +120,7 @@ OVERLAY_ANCHOR_DEFAULTS: dict[str, tuple[float, float, float]] = {
     "furnace": (0.5, 0.55, 0.21),
     "generator": (0.5, 0.56, 0.20),
     "chest_sensor": (0.5, 0.53, 0.08),
+    "advanced_assembler": (0.5, 0.5, 0.22),
 }
 
 
@@ -118,6 +134,15 @@ def cell_positions_128() -> list[tuple[int, int]]:
             pos.append((col * CELL_SIZE, row * CELL_SIZE))
     assert len(pos) == len(CELLS_128_ORDER), f"Slot mismatch: {len(pos)} vs {len(CELLS_128_ORDER)}"
     return pos
+
+
+def cell_positions_128_w7() -> list[tuple[int, int]]:
+    pos: list[tuple[int, int]] = []
+    for row in (8, 9):
+        for col in range(2, 8):
+            pos.append((col * CELL_SIZE, row * CELL_SIZE))
+    assert len(CELLS_128_W7) <= len(pos), f"W7 slot overflow: {len(CELLS_128_W7)} > {len(pos)}"
+    return pos[: len(CELLS_128_W7)]
 
 
 def make_seamless_tile(img: Image.Image, blend_frac: float = 0.14) -> Image.Image:
@@ -250,7 +275,7 @@ def normalize_sprite(rgba: Image.Image, name: str) -> Image.Image:
     crop = rgba.crop((x0, y0, x1, y1))
 
     # 종류별 목표 채움 비율(1×1 풋프린트 일관성 유지)
-    if name == "hub":
+    if name in ("hub", "advanced_assembler"):
         fill = 0.94
     elif name == "pole":
         fill = 0.62
@@ -262,7 +287,7 @@ def normalize_sprite(rgba: Image.Image, name: str) -> Image.Image:
         fill = 0.98
     elif name.startswith("badge_") or name.startswith("icon_") or name in ("drone", "rotor", "drill_burner", "drill_electric", "gear_assembler", "gear_electric"):
         fill = 0.88
-    elif name in ("iron_ore", "copper_ore", "coal", "iron_plate", "copper_plate", "gear", "copper_cable", "circuit"):
+    elif name in ("iron_ore", "copper_ore", "coal", "iron_plate", "copper_plate", "gear", "copper_cable", "circuit", "advanced_circuit", "grid_core"):
         fill = 0.86
     else:
         fill = 0.91
@@ -331,6 +356,8 @@ def detect_dark_socket_anchor(rgba: Image.Image, name: str) -> list[float] | Non
         r = max(0.21, min(0.29, raw_r * 1.18))
     elif name in ("assembler", "electric_assembler"):
         r = max(0.24, min(0.32, raw_r * 1.24))
+    elif name == "advanced_assembler":
+        r = max(0.18, min(0.26, raw_r * 1.1))
     elif name in ("furnace", "generator"):
         r = max(0.16, min(0.26, raw_r * 1.12))
     else:
@@ -376,7 +403,7 @@ def process_raw_manifest(manifest_path: Path) -> int:
 
 def pack_atlas(allow_partial: bool) -> dict[str, Any]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    atlas = Image.new("RGBA", (ATLAS_SIZE, ATLAS_SIZE), (0, 0, 0, 0))
+    atlas = Image.new("RGBA", (ATLAS_WIDTH, ATLAS_HEIGHT), (0, 0, 0, 0))
     frames: dict[str, dict[str, Any]] = {}
     missing: list[str] = []
 
@@ -398,6 +425,8 @@ def pack_atlas(allow_partial: bool) -> dict[str, Any]:
         place(name, x, y, 256)
     for name, (x, y) in zip(CELLS_128_ORDER, cell_positions_128()):
         place(name, x, y, CELL_SIZE)
+    for name, (x, y) in zip(CELLS_128_W7, cell_positions_128_w7()):
+        place(name, x, y, CELL_SIZE)
 
     if missing and not allow_partial:
         raise SystemExit(f"Missing {len(missing)} required sprites in {SPRITES_DIR}: {', '.join(missing)}")
@@ -408,8 +437,8 @@ def pack_atlas(allow_partial: bool) -> dict[str, Any]:
     manifest = {
         "version": 1,
         "image": "atlas.png",
-        "width": ATLAS_SIZE,
-        "height": ATLAS_SIZE,
+        "width": ATLAS_WIDTH,
+        "height": ATLAS_HEIGHT,
         "cellSize": CELL_SIZE,
         "frames": frames,
     }
