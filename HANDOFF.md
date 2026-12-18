@@ -6,7 +6,7 @@
 - **완료 주차**: 1주차 코어 MVP, 2주차 전력망 & 물류 확장, 3주차 연구 & 청사진, 4주차 논리 회로 & 드론, 5주차 고급 자동화 & 청사진 v2 & 목표 시스템, 6주차 Nano Banana 3 비주얼 오버홀, **7주차 심화 물류·대형 설비 & 정식 배포 1.0** (다음: 8주차 1.1 품질 & 확장, `ROADMAP.md` 작성 완료)
 - **최종 갱신**: 2026-12-17
 - **원격 저장소**: https://github.com/nicks2809/GridForge (**Public**, 브랜치 `main`), GitHub Pages(Source: GitHub Actions) 배포 대상 URL https://nicks2809.github.io/GridForge/
-- **커밋(7주차)**: v5 픽스처 `3d74e06` → 아트/아틀라스/브랜딩 `c1c91ad` → 기능·테스트 `91cf593` → README·배포 워크플로 `0fa0879` → 문서(ARCHITECTURE·ROADMAP·HANDOFF·AGENTS)는 `git log` 최신 커밋
+- **커밋(7주차)**: v5 픽스처 `3d74e06` → 아트/아틀라스/브랜딩 `c1c91ad` → 기능·테스트 `91cf593` → README·배포 워크플로 `0fa0879` → 문서 `b8d6f7a` → 배포 검증 반영 HANDOFF는 `git log` 최신 커밋(모두 `origin/main` push 완료)
 
 ## 검증 결과 (마지막 세션)
 | 항목 | 결과 |
@@ -17,7 +17,7 @@
 | 신규 메커닉 | `tests/logistics7.test.ts`(고속 벨트 4틱/칸·처리량 ≥ 2배·혼합 순환 회전·동일 종류 교체 무료/이종 거부·실행 취소, 필터 분배기 선별 정면/좌우 교대·null = 일반 분배·정면 막힘 시 대기·측면 우회·후면 전용·합류 결정론·신호 정지), `tests/advanced.test.ts`(2×2 점유·잠금/비용·4방향 출력 포트·1×1 포트 동일성·포트 합류·둘레 8칸 입력·풋프린트 전력·2배속/NO_POWER·고급 레시피 전용·허브 직납·신호 제어 점유 칸 합·철거 취소 복원·청사진 회전 4회 사본·파서 거부) |
 | 벤치마크 | `tests/benchmark.test.ts` 1만 건물(12,434·드론 218) 평균 4.4~5.3ms/틱(p95 7~9ms, 단언 < 25ms). 같은 환경 A/B(6주차 HEAD worktree)에서 6주차 3.1~4.1ms ↔ 7주차 3.8~4.5ms(측정 편차 포함) |
 | 브라우저 QA | 헤드리스 Chromium(npx 캐시 Playwright 1.65, 대화 scratch `qa-w7.mjs`) **dev 33/33**: 아틀라스 ready·신규 도구 3종·`F/J/0` 표시·v1.0 배지·파비콘/터치 아이콘/OG 200, `0` 키 → 2×2 고스트·클릭 배치(커서 칸 = 좌상단), `F` 드래그 코너 자동 회전, 인스펙터 레시피(조립기 3 + 고급 2)·출력 포트, 데모 공장에서 고급 조립기 허브 납품·전력 만족 1·필터 분배기 선별(측면 구리 0), `V` 클래식 전환, v5 `localStorage` 세이브 자동 변환(토스트·v6 키 저장·v5 키 보존·새로고침 유지·진행 모드 잠금), 4해상도(1280×720·1600×900·1920×1080·1100×700) HUD 겹침 0, **15,018 건물(고속/일반 벨트) 상세 줌 20.71 TPS · LOD 19.99 TPS**, 전 시나리오 콘솔 오류/경고 0. **prod 9/9 × 2**: `vite preview`(루트)와 `/GridForge/` 하위 경로 정적 서버(Pages 모사) 모두 에셋·파비콘·OG 200, 요청 실패 0, 콘솔 오류 0, `__gridforge` 미노출 |
-| 원격 배포 | `deploy.yml` 액션 메이저 버전은 `git ls-remote --tags`로 확인(checkout v7·setup-node v7·configure-pages v6·upload-pages-artifact v5·deploy-pages v5). **GitHub Actions 실제 실행·Pages 공개 URL 응답은 이 세션에서 미검증**(push 직후 원격 러너 결과 확인 필요) |
+| 원격 배포 | `deploy.yml` 액션 메이저 버전은 `git ls-remote --tags`로 확인(checkout v7·setup-node v7·configure-pages v6·upload-pages-artifact v5·deploy-pages v5). push 후 GitHub Actions 실행 [50308984093](https://github.com/nicks2809/GridForge/actions/runs/50308984093) **성공**(build 19s — `npm run check` 포함, deploy 9s). 공개 URL https://nicks2809.github.io/GridForge/ 에서 루트·`atlas.json`·`atlas.png`·`favicon.ico`·`og-image.png` HTTP 200, 라이브 브라우저 QA **9/9**(아틀라스 ready·신규 도구·v1.0·파비콘/OG 200·요청 실패 0·콘솔 오류 0·`__gridforge` 미노출) |
 
 ## 실행 방법
 ```bash
@@ -41,12 +41,12 @@ py tools/build_branding.py               # art/branding → 파비콘·OG·docs/
 - **배포/문서**: `index.html` 메타(설명·OG·트위터 카드·파비콘), 버전 배지 `v1.0`, `README.md`, `.github/workflows/deploy.yml`, `art/PROMPTS.md` 7주차 프롬프트 기록.
 
 ## 다음 첫 작업 (8주차 — 1.1 품질 & 확장)
-1. **배포 확인(최우선)**: GitHub 저장소 Actions 탭에서 `Deploy to GitHub Pages` 첫 실행이 성공했는지, https://nicks2809.github.io/GridForge/ 에서 아틀라스·파비콘·OG가 로드되는지 확인한다. 실패 시 로그 기준으로 `deploy.yml`(Node 버전·액션 메이저 버전·Pages Source 설정) 수정.
-2. **벨트 업그레이드**: `engine.place`에 이종 벨트(일반 ↔ 고속) 제자리 교체 경로 추가(아이템·방향·제어 보존, 비용 차액) + `history` 복합 레코드 + 청사진 `planPaste` 비용 계산 반영 + 보존 법칙 테스트.
-3. **다채널 신호 + 세이브 v7**: 착수 전 현재 v6 코드로 `tests/fixtures/save-v6.json` 픽스처를 먼저 생성·커밋한다(AGENTS.md 세이브 규칙).
+1. **벨트 업그레이드**: `engine.place`에 이종 벨트(일반 ↔ 고속) 제자리 교체 경로 추가(아이템·방향·제어 보존, 비용 차액) + `history` 복합 레코드 + 청사진 `planPaste` 비용 계산 반영 + 보존 법칙 테스트.
+2. **다채널 신호 + 세이브 v7**: 착수 전 현재 v6 코드로 `tests/fixtures/save-v6.json` 픽스처를 먼저 생성·커밋한다(AGENTS.md 세이브 규칙).
+3. 배포는 `main` push 시 자동 실행된다. push 후 `gh run list --repo nicks2809/GridForge`로 결과를 확인한다(토큰에 `workflow` 권한이 있어야 워크플로 파일 변경 push 가능).
 
 ## 알려진 이슈 / 설계상 제한
-- **원격 Pages 배포 미검증**: 워크플로는 로컬에서 YAML·액션 태그·`npm run check`·하위 경로 정적 서빙까지만 확인했다. CI 러너에서 벤치마크 단언(< 25ms/틱)이 느린 러너 때문에 실패할 가능성은 낮지만(예산의 약 20%) 0은 아니다.
+- **원격 배포**: 첫 Pages 배포 성공·공개 URL 동작 확인 완료. CI는 `npm run check` 전체(벤치마크 단언 < 25ms/틱 포함)를 실행하므로 러너 성능 편차로 배포가 실패할 가능성은 낮지만(예산의 약 20%) 0은 아니다. GitHub OAuth 토큰에 `workflow` 권한이 없으면 `.github/workflows/**` 변경 push가 거부된다(7주차에 `gh auth refresh -s workflow`로 해결).
 - 이종 벨트(일반 ↔ 고속) 제자리 교체 없음 — 철거 후 재배치 필요(8주차 대상).
 - 다중 타일은 정사각 n×n만 지원(출력 포트 일반식). 고급 조립기 출력 포트는 1개(정면 앞-왼쪽 칸) 고정이며, 커서 칸이 2×2 좌상단이다.
 - 고급 조립기 기어 오버레이는 `gear_electric` 프레임을 재사용(전용 오버레이 없음). 2×2 회전 사전 베이크로 밉 시트가 10×11 슬롯으로 커졌다(밉 0 기준 약 1320×1452px 캔버스).
